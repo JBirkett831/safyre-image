@@ -231,27 +231,43 @@ fn pattern(c: &mut Colours, x: u32, y: u32, t: f32) -> Option<(Lab, Lab)> {
     (repeats(1, 0) || repeats(0, 1)).then_some((m1, m2))
 }
 
-/// Pick the background at `(x, y)`: everything connected to it that looks
-/// like it (see the module notes).
-pub fn wand(img: &Image, x: u32, y: u32, o: WandOpts) -> Mask {
-    let mut m = Mask::new(img.w, img.h);
-    if x >= img.w || y >= img.h {
-        return m;
-    }
+/// One filled region: what it looked like, and where it reached.
+struct Region {
+    pat: Option<(Lab, Lab)>,
+    seed: Lab,
+    count: usize,
+    /// Touches the top, bottom, left, right edge.
+    sides: [bool; 4],
+}
+
+/// Fill from `(x, y)` through every connected pixel that looks like it,
+/// marking them `id` in `label` (pixels already labelled are left alone).
+fn fill(c: &mut Colours, x: u32, y: u32, o: WandOpts, label: &mut [u32], id: u32) -> Region {
+    let (w, h) = (c.img.w as usize, c.img.h as usize);
     let t = allowed(o.tolerance);
-    let mut c = Colours::new(img);
-    let pat = pattern(&mut c, x, y, t);
-    let seed = c.at((y * img.w + x) as usize);
-    let step = t / 4.0;
-    let cap = 3.0 * t;
-    let (w, h) = (img.w as usize, img.h as usize);
-    let mut taken = vec![false; w * h];
+    let pat = pattern(c, x, y, t);
+    let seed = c.at(y as usize * w + x as usize);
+    let (step, cap) = (t / 4.0, 3.0 * t);
     let start = y as usize * w + x as usize;
-    taken[start] = true;
+    let mut r = Region {
+        pat,
+        seed,
+        count: 0,
+        sides: [false; 4],
+    };
+    if label[start] != 0 {
+        return r;
+    }
+    label[start] = id;
     let mut stack = vec![start];
     while let Some(i) = stack.pop() {
-        let from = c.at(i);
+        r.count += 1;
         let (px, py) = (i % w, i / w);
+        r.sides[0] |= py == 0;
+        r.sides[1] |= py + 1 == h;
+        r.sides[2] |= px == 0;
+        r.sides[3] |= px + 1 == w;
+        let from = c.at(i);
         let ns = [
             (px > 0).then(|| i - 1),
             (px + 1 < w).then(|| i + 1),
@@ -259,7 +275,7 @@ pub fn wand(img: &Image, x: u32, y: u32, o: WandOpts) -> Mask {
             (py + 1 < h).then(|| i + w),
         ];
         for n in ns.into_iter().flatten() {
-            if taken[n] {
+            if label[n] != 0 {
                 continue;
             }
             let col = c.at(n);
@@ -271,31 +287,62 @@ pub fn wand(img: &Image, x: u32, y: u32, o: WandOpts) -> Mask {
                 }
             };
             if ok {
-                taken[n] = true;
+                label[n] = id;
                 stack.push(n);
             }
         }
     }
+    r
+}
+
+/// The mask of the regions in `keep` (by id), softened once at their edge.
+fn finish(c: &mut Colours, label: &[u32], keep: &[(u32, &Region)], o: WandOpts) -> Mask {
+    let mut m = Mask::new(c.img.w, c.img.h);
+    let ids: std::collections::HashSet<u32> = keep.iter().map(|(id, _)| *id).collect();
+    let taken: Vec<bool> = label.iter().map(|l| ids.contains(l)).collect();
     for (a, &on) in m.a.iter_mut().zip(&taken) {
         if on {
             *a = 255;
         }
     }
     if o.smooth {
-        soften(&mut m, &taken, &mut c, pat, seed, t);
+        let t = allowed(o.tolerance);
+        soften(
+            &mut m,
+            &taken,
+            c,
+            |i| {
+                keep.iter()
+                    .find(|(id, _)| *id == label[i])
+                    .map(|(_, r)| (r.pat, r.seed))
+            },
+            t,
+        );
     }
     m
 }
 
+/// Pick the background at `(x, y)`: everything connected to it that looks
+/// like it (see the module notes).
+pub fn wand(img: &Image, x: u32, y: u32, o: WandOpts) -> Mask {
+    if x >= img.w || y >= img.h {
+        return Mask::new(img.w, img.h);
+    }
+    let mut c = Colours::new(img);
+    let mut label = vec![0u32; img.w as usize * img.h as usize];
+    let r = fill(&mut c, x, y, o, &mut label, 1);
+    finish(&mut c, &label, &[(1, &r)], o)
+}
+
 /// Give the pixels just outside the cut part coverage: by how much they
 /// look like background (an anti-aliased edge is part background), and a
-/// little by how much taken ground surrounds them.
+/// little by how much taken ground surrounds them. `region_at(i)`: the
+/// look of the taken region pixel `i` belongs to.
 fn soften(
     m: &mut Mask,
     taken: &[bool],
     c: &mut Colours,
-    pat: Option<(Lab, Lab)>,
-    seed: Lab,
+    region_at: impl Fn(usize) -> Option<(Option<(Lab, Lab)>, Lab)>,
     t: f32,
 ) {
     let (w, h) = (m.w as usize, m.h as usize);
@@ -307,7 +354,7 @@ fn soften(
                 continue;
             }
             let mut around = 0;
-            let mut any_side = None;
+            let mut side = None;
             for dy in -1i32..=1 {
                 for dx in -1i32..=1 {
                     let (nx, ny) = (x as i32 + dx, y as i32 + dy);
@@ -317,22 +364,20 @@ fn soften(
                     let n = ny as usize * w + nx as usize;
                     if taken[n] {
                         around += 1;
-                        if dx == 0 || dy == 0 {
-                            any_side = Some(n);
+                        if side.is_none() || dx == 0 || dy == 0 {
+                            side = Some(n);
                         }
                     }
                 }
             }
-            if around == 0 {
+            let Some(n) = side else { continue };
+            let Some((pat, seed)) = region_at(n) else {
                 continue;
-            }
+            };
             let col = c.at(i);
             let d = match pat {
                 Some((a, b)) => seg_dist(col, a, b) / PATTERN_SHARE,
-                None => {
-                    let from = any_side.map(|n| c.at(n)).unwrap_or(seed);
-                    dist(col, seed).min(dist(col, from))
-                }
+                None => dist(col, seed).min(dist(col, c.at(n))),
             };
             let by_colour = (1.0 - (d - t) / reach).clamp(0.0, 1.0);
             let by_ground = 0.25 * around as f32 / 8.0;
@@ -343,10 +388,10 @@ fn soften(
 
 /// The background without a click: every region the wand finds from the
 /// picture's border that is big and edge-hugging enough to be background.
+/// All border seeds share one fill, so no ground is filled twice.
 pub fn remove_background(img: &Image, o: WandOpts) -> Mask {
-    let mut out = Mask::new(img.w, img.h);
     if img.w == 0 || img.h == 0 {
-        return out;
+        return Mask::new(img.w, img.h);
     }
     let (w, h) = (img.w, img.h);
     let mut seeds = Vec::new();
@@ -358,28 +403,28 @@ pub fn remove_background(img: &Image, o: WandOpts) -> Mask {
         seeds.push((0, y));
         seeds.push((w - 1, y));
     }
+    let mut c = Colours::new(img);
+    let mut label = vec![0u32; w as usize * h as usize];
     let total = (w * h) as f32;
+    let mut regions = Vec::new();
     for (x, y) in seeds {
-        if out.get(x, y) >= 128 {
+        if label[(y * w + x) as usize] != 0 {
             continue;
         }
-        let m = wand(img, x, y, o);
-        let area = m.count() as f32 / total;
-        let on = |px: u32, py: u32| m.get(px, py) >= 128;
-        let sides = [
-            (0..w).any(|px| on(px, 0)),
-            (0..w).any(|px| on(px, h - 1)),
-            (0..h).any(|py| on(0, py)),
-            (0..h).any(|py| on(w - 1, py)),
-        ]
-        .iter()
-        .filter(|&&s| s)
-        .count();
-        if area >= 0.15 || (sides >= 2 && area >= 0.02) {
-            out.union(&m);
-        }
+        let id = regions.len() as u32 + 1;
+        let r = fill(&mut c, x, y, o, &mut label, id);
+        regions.push((id, r));
     }
-    out
+    let keep: Vec<(u32, &Region)> = regions
+        .iter()
+        .filter(|(_, r)| {
+            let area = r.count as f32 / total;
+            let sides = r.sides.iter().filter(|&&s| s).count();
+            area >= 0.15 || (sides >= 2 && area >= 0.02)
+        })
+        .map(|(id, r)| (*id, r))
+        .collect();
+    finish(&mut c, &label, &keep, o)
 }
 
 #[cfg(test)]

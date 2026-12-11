@@ -336,3 +336,33 @@ fn wand_checker_spares_light_skin() {
     assert!(at(&m, 60, 45) < 128);
     assert!(at(&m, 110, 110) >= 128);
 }
+
+#[test]
+#[ignore]
+fn remove_background_fast_on_busy_picture() {
+    let img = fill(1000, 1000, |x, y| {
+        let n = |c| (noise(x, y, c) % 256) as u8;
+        [n(0), n(1), n(2), 255]
+    });
+    let t = std::time::Instant::now();
+    let m = remove_background(&img, opts());
+    assert_eq!(m.count(), 0);
+    assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
+}
+
+#[test]
+#[ignore]
+fn remove_background_fast_on_photo_sized_picture() {
+    // White background, a subject touching the bottom edge.
+    let img = fill(2000, 1500, |x, y| {
+        if dist(x, y, 1000.0, 1500.0) < 600.0 {
+            [90, 60, 40, 255]
+        } else {
+            grey(252)
+        }
+    });
+    let t = std::time::Instant::now();
+    let m = remove_background(&img, opts());
+    assert!(m.count() > 1_500_000);
+    assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
+}
