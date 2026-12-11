@@ -1,0 +1,19 @@
+[package]
+name = "safyre-image"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Safyre Image: a drop-style image editor for Safyre OS"
+repository = "https://github.com/JBirkett831/safyre-image"
+
+[dependencies]
+anyhow = "1"
+winit = "0.30"
+glutin = "0.32"
+glutin-winit = "0.5"
+raw-window-handle = "0.6"
+glow = "0.16"
+fontdue = "0.9.5"
+
+[lints.rust]
+unsafe_code = "deny"
