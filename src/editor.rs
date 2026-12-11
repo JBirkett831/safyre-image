@@ -1,0 +1,1996 @@
+//! The editor: what the owner is doing to the picture, driven by input and
+//! answering with effects the app carries out (pickers, clipboard, new
+//! drops). No window or GPU here, so it can be tested.
+
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use crate::{
+    doc::{
+        Doc, Layer, LayerKind,
+        history::{History, Step},
+        image::{Image, Rect},
+        mask::Mask,
+    },
+    io::{
+        clip::PasteError,
+        store::{Id, Recent, Store},
+    },
+    tools::{
+        colour,
+        lasso::lasso,
+        paint::{BrushOpts, PaintMode, Stroke},
+        text::{Fonts, TextSpec},
+        transform,
+        wand::{WandOpts, remove_background, wand},
+    },
+    ui::layout::Tool,
+    view::View,
+};
+
+/// Undo memory.
+pub const HISTORY_BYTES: usize = 768 * 1024 * 1024;
+/// Kept pictures are saved this long after the last change.
+pub const SAVE_AFTER: Duration = Duration::from_secs(2);
+/// How long a note shows.
+pub const NOTE_FOR: Duration = Duration::from_secs(3);
+/// A new picture's size.
+pub const NEW_SIZE: (u32, u32) = (1200, 800);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Mods {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Key {
+    /// A printable key, lower case.
+    Char(char),
+    Delete,
+    Backspace,
+    Enter,
+    Escape,
+    Space,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Button {
+    Primary,
+    Middle,
+    Secondary,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Input {
+    Down {
+        at: (f32, f32),
+        button: Button,
+        mods: Mods,
+    },
+    Move {
+        at: (f32, f32),
+    },
+    Up {
+        at: (f32, f32),
+        button: Button,
+    },
+    /// `pixels`: a touchpad (fine) rather than wheel notches.
+    Scroll {
+        at: (f32, f32),
+        delta: (f32, f32),
+        pixels: bool,
+        mods: Mods,
+    },
+    Key {
+        key: Key,
+        mods: Mods,
+        down: bool,
+    },
+    /// Typed characters (for text and names).
+    Text(String),
+    Resize((f32, f32)),
+}
+
+/// Things the app does for the editor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    /// Start another Safyre Image with these arguments (a new drop).
+    Spawn(Vec<String>),
+    /// Ask the Open picker; answer with [`Editor::opened`].
+    PickOpen {
+        as_layer: bool,
+    },
+    /// Ask the Save picker; answer with [`Editor::saved_png_to`] or
+    /// [`Editor::exported_jpeg_to`] after writing.
+    PickSave {
+        png: bool,
+        name: String,
+        folder: Option<PathBuf>,
+    },
+    /// Write `bytes` to `path` (a save to a known place).
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+    /// Read the clipboard; answer with [`Editor::pasted`].
+    Paste {
+        as_new: bool,
+    },
+    CopyImage(Image),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PicAction {
+    New,
+    Open,
+    AddLayer,
+    PasteNew,
+    SavePng,
+    ExportJpeg,
+    Undo,
+    Redo,
+}
+
+impl PicAction {
+    pub const MENU: [PicAction; 8] = [
+        PicAction::New,
+        PicAction::Open,
+        PicAction::AddLayer,
+        PicAction::PasteNew,
+        PicAction::SavePng,
+        PicAction::ExportJpeg,
+        PicAction::Undo,
+        PicAction::Redo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PicAction::New => "New",
+            PicAction::Open => "Open…",
+            PicAction::AddLayer => "Add as layer…",
+            PicAction::PasteNew => "Paste as new",
+            PicAction::SavePng => "Save PNG…",
+            PicAction::ExportJpeg => "Export JPEG…",
+            PicAction::Undo => "Undo",
+            PicAction::Redo => "Redo",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LayerAction {
+    Copy,
+    Paste,
+    Duplicate,
+    MergeDown,
+    Hide,
+    Rename,
+    Delete,
+}
+
+impl LayerAction {
+    pub const MENU: [LayerAction; 7] = [
+        LayerAction::Copy,
+        LayerAction::Paste,
+        LayerAction::Duplicate,
+        LayerAction::MergeDown,
+        LayerAction::Hide,
+        LayerAction::Rename,
+        LayerAction::Delete,
+    ];
+}
+
+/// Which colour a swatch pill sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ColourFor {
+    Brush,
+    Tint,
+    Text,
+}
+
+/// The settings in tool pills.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Control {
+    WandTolerance,
+    WandSmooth,
+    RemoveBackground,
+    DeleteSelection,
+    CutToLayer,
+    CopySelection,
+    SelectNone,
+    Size,
+    Hardness,
+    Opacity,
+    Colour(ColourFor),
+    Strength,
+    Hue,
+    Saturation,
+    Brightness,
+    Apply,
+    Font,
+    TextSize,
+    Bold,
+    Italic,
+    WholePicture,
+    RotateLeft,
+    RotateRight,
+    FlipH,
+    FlipV,
+    Angle,
+    Width,
+    Height,
+    LockAspect,
+    Resize,
+    Crop,
+    CanvasSize,
+}
+
+/// What a click landed on (topmost first in the scene).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Target {
+    Tool(Tool),
+    PictureBead,
+    Picture(PicAction),
+    Layer(usize),
+    LayerPlus,
+    LayerUp,
+    LayerDown,
+    LayerMenu(usize, LayerAction),
+    Control(Control),
+    Swatch(ColourFor, usize),
+    Start(PicAction),
+    Recent(usize),
+    Forget(usize),
+    /// Inside a pill or menu but on nothing: keeps clicks off the picture.
+    Backing,
+}
+
+/// The shortcut keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Command {
+    Tool(Tool),
+    Copy,
+    Cut,
+    Paste,
+    DeleteSelection,
+    CutToLayer,
+    MergeDown,
+    Undo,
+    Redo,
+    SavePng,
+    Picture(PicAction),
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    Actual,
+    SelectNone,
+}
+
+/// The command a key press means, if any.
+pub fn shortcut(key: &Key, m: Mods) -> Option<Command> {
+    use Command as C;
+    Some(match (key, m.ctrl, m.shift) {
+        (Key::Char('z'), true, false) => C::Undo,
+        (Key::Char('z'), true, true) => C::Redo,
+        (Key::Char('y'), true, false) => C::Redo,
+        (Key::Char('c'), true, _) => C::Copy,
+        (Key::Char('x'), true, _) => C::Cut,
+        (Key::Char('v'), true, _) => C::Paste,
+        (Key::Char('j'), true, _) => C::CutToLayer,
+        (Key::Char('e'), true, _) => C::MergeDown,
+        (Key::Char('s'), true, _) => C::SavePng,
+        (Key::Char('o'), true, _) => C::Picture(PicAction::Open),
+        (Key::Char('n'), true, _) => C::Picture(PicAction::New),
+        (Key::Char('d'), true, _) => C::SelectNone,
+        (Key::Delete | Key::Backspace, false, _) => C::DeleteSelection,
+        (Key::Char('v'), false, _) => C::Tool(Tool::Move),
+        (Key::Char('w'), false, _) => C::Tool(Tool::Wand),
+        (Key::Char('l'), false, _) => C::Tool(Tool::Lasso),
+        (Key::Char('b'), false, _) => C::Tool(Tool::Brush),
+        (Key::Char('e'), false, _) => C::Tool(Tool::Eraser),
+        (Key::Char('t'), false, _) => C::Tool(Tool::Text),
+        (Key::Char('r'), false, _) => C::Tool(Tool::Recolour),
+        (Key::Char('+' | '='), false, _) => C::ZoomIn,
+        (Key::Char('-'), false, _) => C::ZoomOut,
+        (Key::Char('0'), false, _) => C::Fit,
+        (Key::Char('1'), false, _) => C::Actual,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum SaveTarget {
+    Ask {
+        name: String,
+        folder: Option<PathBuf>,
+    },
+    To(PathBuf),
+}
+
+/// The 12 colours of the swatch pill.
+pub const SWATCHES: [[u8; 3]; 12] = [
+    [17, 17, 17],
+    [255, 255, 255],
+    [128, 128, 128],
+    [220, 38, 38],
+    [234, 120, 30],
+    [240, 200, 40],
+    [60, 170, 70],
+    [40, 160, 150],
+    [40, 100, 220],
+    [138, 43, 226],
+    [230, 90, 160],
+    [120, 72, 40],
+];
+
+/// What a press-and-drag is doing.
+enum Gesture {
+    None,
+    Stroke {
+        stroke: Stroke,
+        mode: PaintMode,
+        layer: usize,
+        before: Image,
+    },
+    Lasso {
+        points: Vec<(f32, f32)>,
+        add: bool,
+    },
+    MoveLayer {
+        from: (f32, f32),
+        start: (i32, i32),
+        layer: usize,
+        before: Vec<Layer>,
+    },
+    Pan {
+        last: (f32, f32),
+    },
+    Crop {
+        from: (f32, f32),
+        to: (f32, f32),
+    },
+    LayerDrag {
+        from: usize,
+        y: f32,
+    },
+    Number {
+        control: Control,
+        last_x: f32,
+    },
+}
+
+/// A recolour being tried out, not yet applied.
+struct Recolouring {
+    layer: usize,
+    rect: Rect,
+    before: Image,
+}
+
+/// Text being typed into a text layer.
+struct Typing {
+    layer: usize,
+    before: Vec<Layer>,
+    /// The placeholder is still there: the first key replaces it.
+    fresh: bool,
+}
+
+pub struct Editor {
+    pub doc: Option<Doc>,
+    pub id: Option<Id>,
+    pub origin: Option<PathBuf>,
+    png_to: Option<PathBuf>,
+    pub view: Option<View>,
+    pub win: (f32, f32),
+    pub tool: Tool,
+    pub wand: WandOpts,
+    pub brush: BrushOpts,
+    pub eraser: BrushOpts,
+    pub tint: [u8; 3],
+    pub strength: f32,
+    pub hue: f32,
+    pub sat: f32,
+    pub bright: f32,
+    pub text: TextSpec,
+    pub whole: bool,
+    pub angle: f32,
+    pub size_to: (u32, u32),
+    pub lock: bool,
+    history: History,
+    /// Changed layer areas (layer pixels) not yet sent to the screen.
+    pub dirty: Vec<(u64, Rect)>,
+    pub mask_changed: bool,
+    /// Bumped when a layer's pixels change (for its bead's thumbnail).
+    pub versions: HashMap<u64, u64>,
+    changed_at: Option<Instant>,
+    pub note: Option<(String, Instant)>,
+    gesture: Gesture,
+    recolouring: Option<Recolouring>,
+    typing: Option<Typing>,
+    pub renaming: Option<(usize, String)>,
+    pub pointer: (f32, f32),
+    pub space: bool,
+    pub menu: Option<Target>,
+    pub swatches: Option<ColourFor>,
+    pub layer_first: usize,
+    pub hover: Option<Target>,
+    pub crop_rect: Option<Rect>,
+    fonts: Option<Fonts>,
+    pub families: Vec<String>,
+    pub store: Store,
+    pub recent: Vec<Recent>,
+}
+
+impl Editor {
+    pub fn new(store: Store) -> Editor {
+        let recent = store.recent();
+        Editor {
+            doc: None,
+            id: None,
+            origin: None,
+            png_to: None,
+            view: None,
+            win: (960.0, 680.0),
+            tool: Tool::Wand,
+            wand: WandOpts::default(),
+            brush: BrushOpts::default(),
+            eraser: BrushOpts {
+                size: 24.0,
+                ..BrushOpts::default()
+            },
+            tint: [138, 43, 226],
+            strength: 0.8,
+            hue: 0.0,
+            sat: 0.0,
+            bright: 0.0,
+            text: TextSpec {
+                text: String::new(),
+                family: "Inter".into(),
+                size: 48.0,
+                colour: [17, 17, 17, 255],
+                bold: false,
+                italic: false,
+            },
+            whole: false,
+            angle: 15.0,
+            size_to: (0, 0),
+            lock: true,
+            history: History::new(HISTORY_BYTES),
+            dirty: Vec::new(),
+            mask_changed: false,
+            versions: HashMap::new(),
+            changed_at: None,
+            note: None,
+            gesture: Gesture::None,
+            recolouring: None,
+            typing: None,
+            renaming: None,
+            pointer: (0.0, 0.0),
+            space: false,
+            menu: None,
+            swatches: None,
+            layer_first: 0,
+            hover: None,
+            crop_rect: None,
+            fonts: None,
+            families: Vec::new(),
+            store,
+            recent,
+        }
+    }
+
+    // ---- Pictures in and out -------------------------------------------
+
+    fn start(&mut self, doc: Doc, origin: Option<PathBuf>) {
+        self.size_to = (doc.w, doc.h);
+        self.doc = Some(doc);
+        self.id = Some(self.store.create(origin.as_deref()));
+        self.origin = origin;
+        self.png_to = None;
+        self.view = None;
+        self.history = History::new(HISTORY_BYTES);
+        self.mask_changed = true;
+        self.changed();
+    }
+
+    /// Show `img` as a new picture here.
+    pub fn open_image(&mut self, img: Image, origin: Option<PathBuf>) {
+        let name = origin
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Picture".into());
+        self.start(Doc::from_image(img, &name), origin);
+    }
+
+    /// Carry on with kept picture `id`.
+    pub fn open_kept(&mut self, id: Id) -> std::io::Result<()> {
+        let (doc, origin) = self.store.load(&id)?;
+        self.size_to = (doc.w, doc.h);
+        self.doc = Some(doc);
+        self.id = Some(id);
+        self.origin = origin;
+        self.view = None;
+        self.mask_changed = true;
+        Ok(())
+    }
+
+    pub fn new_picture(&mut self) {
+        self.start(Doc::new(NEW_SIZE.0, NEW_SIZE.1), None);
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.note = Some((text.into(), Instant::now()));
+    }
+
+    /// Something changed: keep it soon.
+    fn changed(&mut self) {
+        self.changed_at = Some(Instant::now());
+    }
+
+    fn touched(&mut self, layer: usize, r: Option<Rect>) {
+        let Some(doc) = &self.doc else { return };
+        let Some(l) = doc.layers.get(layer) else {
+            return;
+        };
+        let r = r.unwrap_or(l.image.bounds());
+        self.dirty.push((l.id, r));
+        *self.versions.entry(l.id).or_default() += 1;
+        self.changed();
+    }
+
+    fn touched_all(&mut self) {
+        let n = self.doc.as_ref().map_or(0, |d| d.layers.len());
+        for i in 0..n {
+            self.touched(i, None);
+        }
+        self.mask_changed = true;
+    }
+
+    /// The kept copy is due: the picture to save (and where), when it is.
+    pub fn due_save(&mut self, force: bool) -> Option<(Id, Doc, Option<PathBuf>)> {
+        let at = self.changed_at?;
+        if !force && (at.elapsed() < SAVE_AFTER || !matches!(self.gesture, Gesture::None)) {
+            return None;
+        }
+        self.changed_at = None;
+        Some((self.id.clone()?, self.doc.clone()?, self.origin.clone()))
+    }
+
+    pub fn opened(&mut self, paths: Vec<PathBuf>, as_layer: bool) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for p in paths {
+            if as_layer && self.doc.is_some() {
+                match crate::io::load::open(&p) {
+                    Ok(img) => {
+                        let name = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "Layer".into());
+                        self.add_image_layer(img, &name);
+                    }
+                    Err(e) => self.say(e.to_string()),
+                }
+            } else if self.doc.is_none() {
+                match crate::io::load::open(&p) {
+                    Ok(img) => self.open_image(img, Some(p)),
+                    Err(e) => self.say(e.to_string()),
+                }
+            } else {
+                fx.push(Effect::Spawn(vec![p.to_string_lossy().into_owned()]));
+            }
+        }
+        fx
+    }
+
+    /// A picture added on top, centred on the picture.
+    fn add_image_layer(&mut self, img: Image, name: &str) {
+        let Some(doc) = &mut self.doc else { return };
+        let before = (doc.layers.clone(), doc.current, (doc.w, doc.h));
+        let mut l = Layer::raster(name, img);
+        l.x = (doc.w as i32 - l.image.w as i32) / 2;
+        l.y = (doc.h as i32 - l.image.h as i32) / 2;
+        doc.current = doc.layers.len() - 1;
+        let i = doc.add_layer(l);
+        self.record_layers(before);
+        self.touched(i, None);
+    }
+
+    pub fn pasted(&mut self, r: Result<Image, PasteError>, as_new: bool) {
+        match r {
+            Ok(img) if as_new || self.doc.is_none() => self.open_image(img, None),
+            Ok(img) => self.add_image_layer(img, "Pasted"),
+            Err(e) => self.say(e.to_string()),
+        }
+    }
+
+    pub fn save_png_target(&self) -> SaveTarget {
+        if let Some(p) = &self.png_to {
+            return SaveTarget::To(p.clone());
+        }
+        let stem = self
+            .origin
+            .as_deref()
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".into());
+        SaveTarget::Ask {
+            name: format!("{stem}.png"),
+            folder: self
+                .origin
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        }
+    }
+
+    pub fn saved_png_to(&mut self, p: PathBuf) {
+        self.png_to = Some(p);
+        self.say("Saved");
+    }
+
+    pub fn exported_jpeg_to(&mut self, _p: PathBuf) {
+        self.say("Saved");
+    }
+
+    fn flat(&self) -> Option<Image> {
+        self.doc.as_ref().map(crate::doc::compose::flatten)
+    }
+
+    /// The bytes for a Save PNG to `path` (or JPEG).
+    pub fn file_bytes(&self, png: bool) -> Option<Vec<u8>> {
+        let f = self.flat()?;
+        Some(if png {
+            crate::io::save::png(&f)
+        } else {
+            crate::io::save::jpeg(&f, 90)
+        })
+    }
+
+    pub fn picture_action(&mut self, a: PicAction) -> Vec<Effect> {
+        self.menu = None;
+        let open = self.doc.is_some();
+        match a {
+            PicAction::New if open => vec![Effect::Spawn(vec!["--new".into()])],
+            PicAction::New => {
+                self.new_picture();
+                vec![]
+            }
+            PicAction::Open => vec![Effect::PickOpen { as_layer: false }],
+            PicAction::AddLayer if open => vec![Effect::PickOpen { as_layer: true }],
+            PicAction::AddLayer => vec![Effect::PickOpen { as_layer: false }],
+            PicAction::PasteNew if open => vec![Effect::Spawn(vec!["--paste".into()])],
+            PicAction::PasteNew => vec![Effect::Paste { as_new: true }],
+            PicAction::SavePng if open => match self.save_png_target() {
+                SaveTarget::To(path) => match self.file_bytes(true) {
+                    Some(bytes) => vec![Effect::Write { path, bytes }],
+                    None => vec![],
+                },
+                SaveTarget::Ask { name, folder } => vec![Effect::PickSave {
+                    png: true,
+                    name,
+                    folder,
+                }],
+            },
+            PicAction::ExportJpeg if open => {
+                let SaveTarget::Ask { name, folder } = self.save_png_target_asking() else {
+                    return vec![];
+                };
+                vec![Effect::PickSave {
+                    png: false,
+                    name: name.trim_end_matches(".png").to_string() + ".jpg",
+                    folder,
+                }]
+            }
+            PicAction::Undo => {
+                self.undo();
+                vec![]
+            }
+            PicAction::Redo => {
+                self.redo();
+                vec![]
+            }
+            _ => vec![],
+        }
+    }
+
+    fn save_png_target_asking(&self) -> SaveTarget {
+        let p = self.png_to.clone();
+        match (self.save_png_target(), p) {
+            (SaveTarget::To(_), Some(p)) => SaveTarget::Ask {
+                name: p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                folder: p.parent().map(Path::to_path_buf),
+            },
+            (t, _) => t,
+        }
+    }
+
+    // ---- Undo ------------------------------------------------------------
+
+    fn record_layers(&mut self, before: (Vec<Layer>, usize, (u32, u32))) {
+        let Some(doc) = &self.doc else { return };
+        self.history.record(Step::Layers {
+            before: before.0,
+            before_current: before.1,
+            after: doc.layers.clone(),
+            after_current: doc.current,
+            before_size: before.2,
+            after_size: (doc.w, doc.h),
+        });
+        self.changed();
+    }
+
+    fn snapshot(&self) -> Option<(Vec<Layer>, usize, (u32, u32))> {
+        self.doc
+            .as_ref()
+            .map(|d| (d.layers.clone(), d.current, (d.w, d.h)))
+    }
+
+    fn record_pixels(&mut self, layer: usize, rect: Rect, before: Image) {
+        let Some(doc) = &self.doc else { return };
+        let after = doc.snapshot_rect(layer, rect);
+        self.history.record(Step::Pixels {
+            layer,
+            rect,
+            before,
+            after,
+        });
+        self.touched(layer, Some(rect));
+    }
+
+    fn finish_pending(&mut self) {
+        self.apply_recolour();
+        self.stop_typing();
+    }
+
+    pub fn undo(&mut self) {
+        self.finish_pending();
+        if let Some(doc) = &mut self.doc
+            && self.history.undo(doc)
+        {
+            self.touched_all();
+        }
+    }
+
+    pub fn redo(&mut self) {
+        self.finish_pending();
+        if let Some(doc) = &mut self.doc
+            && self.history.redo(doc)
+        {
+            self.touched_all();
+        }
+    }
+
+    // ---- Selection -----------------------------------------------------
+
+    fn set_selection(&mut self, m: Option<Mask>, add: bool) {
+        let Some(doc) = &mut self.doc else { return };
+        doc.selection = match (doc.selection.take(), m) {
+            (Some(mut old), Some(new)) if add => {
+                old.union(&new);
+                Some(old)
+            }
+            (_, m) => m.filter(|m| m.count() > 0),
+        };
+        self.mask_changed = true;
+    }
+
+    /// The current layer flattened onto a picture-sized image, for the wand
+    /// to look at.
+    fn current_on_picture(&self) -> Option<Image> {
+        let doc = self.doc.as_ref()?;
+        let l = doc.layers.get(doc.current)?;
+        let mut img = Image::new(doc.w, doc.h);
+        img.paste(&l.image, l.x, l.y);
+        Some(img)
+    }
+
+    pub fn wand_at(&mut self, p: (f32, f32), add: bool) {
+        let Some(img) = self.current_on_picture() else {
+            return;
+        };
+        if p.0 < 0.0 || p.1 < 0.0 || p.0 >= img.w as f32 || p.1 >= img.h as f32 {
+            return;
+        }
+        let m = wand(&img, p.0 as u32, p.1 as u32, self.wand);
+        self.set_selection(Some(m), add);
+    }
+
+    fn remove_background(&mut self) {
+        let Some(img) = self.current_on_picture() else {
+            return;
+        };
+        let m = remove_background(&img, self.wand);
+        if m.count() == 0 {
+            self.say("No plain background found");
+            return;
+        }
+        self.set_selection(Some(m), false);
+        self.delete_selection();
+    }
+
+    pub fn delete_selection(&mut self) {
+        self.finish_pending();
+        let Some(doc) = &mut self.doc else { return };
+        let i = doc.current;
+        let Some(sel) = &doc.selection else { return };
+        let l = &doc.layers[i];
+        let Some(r) = sel.bounds().and_then(|b| {
+            b.intersect(Rect {
+                x: l.x,
+                y: l.y,
+                w: l.image.w,
+                h: l.image.h,
+            })
+        }) else {
+            return;
+        };
+        let local = Rect {
+            x: r.x - l.x,
+            y: r.y - l.y,
+            ..r
+        };
+        let before = doc.snapshot_rect(i, local);
+        doc.delete_selection();
+        self.record_pixels(i, local, before);
+    }
+
+    fn selection_to_layer(&mut self, cut: bool) {
+        self.finish_pending();
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        let made = if cut {
+            doc.cut_to_layer()
+        } else {
+            doc.copy_to_layer()
+        };
+        if made.is_some() {
+            self.record_layers(before);
+            self.touched_all();
+        } else {
+            self.say("Nothing selected on this layer");
+        }
+    }
+
+    fn copy(&mut self) -> Vec<Effect> {
+        let Some(doc) = &self.doc else { return vec![] };
+        let img = match doc.copy_selection() {
+            Some(i) => i,
+            None => doc.layers[doc.current].image.clone(),
+        };
+        vec![Effect::CopyImage(img)]
+    }
+
+    // ---- Tools -------------------------------------------------------------
+
+    pub fn set_tool(&mut self, t: Tool) {
+        if t != self.tool {
+            self.finish_pending();
+            self.crop_rect = None;
+        }
+        self.tool = t;
+        self.swatches = None;
+        self.menu = None;
+    }
+
+    fn pic(&self, at: (f32, f32)) -> (f32, f32) {
+        self.view.map_or(at, |v| v.to_pic(at))
+    }
+
+    /// Restart the recolour preview from its snapshot with the current
+    /// settings.
+    fn preview_recolour(&mut self) {
+        let Some(doc) = &mut self.doc else { return };
+        if self.recolouring.is_none() {
+            let i = doc.current;
+            let l = &doc.layers[i];
+            let whole = l.image.bounds();
+            let rect = match doc.selection.as_ref().and_then(Mask::bounds) {
+                Some(b) => b
+                    .intersect(Rect {
+                        x: l.x,
+                        y: l.y,
+                        w: l.image.w,
+                        h: l.image.h,
+                    })
+                    .map(|r| Rect {
+                        x: r.x - l.x,
+                        y: r.y - l.y,
+                        ..r
+                    }),
+                None => Some(whole),
+            };
+            let Some(rect) = rect else { return };
+            let before = doc.snapshot_rect(i, rect);
+            self.recolouring = Some(Recolouring {
+                layer: i,
+                rect,
+                before,
+            });
+        }
+        let Some(rc) = &self.recolouring else { return };
+        let l = &mut doc.layers[rc.layer];
+        let mut part = rc.before.clone();
+        let area = doc
+            .selection
+            .as_ref()
+            .map(|m| (m, l.x + rc.rect.x, l.y + rc.rect.y));
+        colour::tint(&mut part, area, self.tint, self.strength);
+        colour::hsb(&mut part, area, self.hue, self.sat, self.bright);
+        l.image.paste(&part, rc.rect.x, rc.rect.y);
+        let (layer, rect) = (rc.layer, rc.rect);
+        self.touched(layer, Some(rect));
+    }
+
+    fn apply_recolour(&mut self) {
+        if let Some(rc) = self.recolouring.take() {
+            self.record_pixels(rc.layer, rc.rect, rc.before);
+            (self.hue, self.sat, self.bright) = (0.0, 0.0, 0.0);
+        }
+    }
+
+    pub fn start_text_at(&mut self, p: (f32, f32)) {
+        self.finish_pending();
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        // Clicking an existing text layer edits it.
+        let hit = (0..doc.layers.len()).rev().find(|&i| {
+            let l = &doc.layers[i];
+            matches!(l.kind, LayerKind::Text(_))
+                && l.visible
+                && p.0 >= l.x as f32
+                && p.1 >= l.y as f32
+                && p.0 < (l.x + l.image.w as i32) as f32
+                && p.1 < (l.y + l.image.h as i32) as f32
+        });
+        let (layer, fresh) = match hit {
+            Some(i) => {
+                doc.current = i;
+                if let LayerKind::Text(t) = &doc.layers[i].kind {
+                    self.text = TextSpec {
+                        text: String::new(),
+                        ..t.clone()
+                    };
+                }
+                (i, false)
+            }
+            None => {
+                let mut l = Layer::raster("Text", Image::new(1, 1));
+                l.x = p.0 as i32;
+                l.y = p.1 as i32;
+                l.kind = LayerKind::Text(TextSpec {
+                    text: "Text".into(),
+                    ..self.text.clone()
+                });
+                (doc.add_layer(l), true)
+            }
+        };
+        self.typing = Some(Typing {
+            layer,
+            before: before.0,
+            fresh,
+        });
+        self.render_text(layer);
+    }
+
+    fn render_text(&mut self, layer: usize) {
+        let Some(doc) = &mut self.doc else { return };
+        let Some(l) = doc.layers.get_mut(layer) else {
+            return;
+        };
+        let LayerKind::Text(spec) = &l.kind else {
+            return;
+        };
+        let fonts = self.fonts.get_or_insert_with(Fonts::load);
+        l.image = fonts.render(spec);
+        self.touched(layer, None);
+    }
+
+    fn edit_text(&mut self, f: impl FnOnce(&mut TextSpec, bool)) {
+        let Some(t) = &mut self.typing else { return };
+        let (layer, fresh) = (t.layer, t.fresh);
+        t.fresh = false;
+        let Some(doc) = &mut self.doc else { return };
+        let Some(l) = doc.layers.get_mut(layer) else {
+            return;
+        };
+        if let LayerKind::Text(spec) = &mut l.kind {
+            f(spec, fresh);
+            if let Some(first) = spec.text.lines().next() {
+                l.name = first.chars().take(24).collect();
+            }
+        }
+        self.render_text(layer);
+    }
+
+    fn stop_typing(&mut self) {
+        if let Some(t) = self.typing.take()
+            && let Some(doc) = &self.doc
+        {
+            let before = (t.before, doc.current, (doc.w, doc.h));
+            self.record_layers(before);
+        }
+    }
+
+    /// Change the settings of the text being typed (font, size, style).
+    fn restyle_text(&mut self) {
+        let spec = self.text.clone();
+        self.edit_text(|t, _| {
+            t.family = spec.family;
+            t.size = spec.size;
+            t.colour = spec.colour;
+            t.bold = spec.bold;
+            t.italic = spec.italic;
+        });
+    }
+
+    // ---- Transform -------------------------------------------------------
+
+    fn transform(&mut self, c: Control) {
+        self.finish_pending();
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let whole = self.whole;
+        let (angle, size_to) = (self.angle, self.size_to);
+        let Some(doc) = &mut self.doc else { return };
+        let i = doc.current;
+        match (c, whole) {
+            (Control::RotateLeft | Control::RotateRight, true) => {
+                let deg = if c == Control::RotateRight {
+                    90.0
+                } else {
+                    270.0
+                };
+                let (w, h) = (doc.w as i32, doc.h as i32);
+                for l in &mut doc.layers {
+                    let (lw, lh) = (l.image.w as i32, l.image.h as i32);
+                    l.image = transform::rotate(&l.image, deg);
+                    (l.x, l.y) = if deg == 90.0 {
+                        (h - (l.y + lh), l.x)
+                    } else {
+                        (l.y, w - (l.x + lw))
+                    };
+                    l.kind = LayerKind::Raster;
+                }
+                (doc.w, doc.h) = (doc.h, doc.w);
+                doc.selection = None;
+            }
+            (Control::FlipH | Control::FlipV, true) => {
+                let (w, h) = (doc.w as i32, doc.h as i32);
+                for l in &mut doc.layers {
+                    if c == Control::FlipH {
+                        transform::flip_h(&mut l.image);
+                        l.x = w - (l.x + l.image.w as i32);
+                    } else {
+                        transform::flip_v(&mut l.image);
+                        l.y = h - (l.y + l.image.h as i32);
+                    }
+                    l.kind = LayerKind::Raster;
+                }
+                doc.selection = None;
+            }
+            (Control::Resize, true) => doc.resize_picture(size_to.0.max(1), size_to.1.max(1)),
+            (Control::CanvasSize, _) => {
+                doc.canvas_size(size_to.0.max(1), size_to.1.max(1), (0.5, 0.5))
+            }
+            (Control::RotateLeft, false) => doc.transform_layer(i, |m| transform::rotate(m, 270.0)),
+            (Control::RotateRight, false) => doc.transform_layer(i, |m| transform::rotate(m, 90.0)),
+            (Control::Angle, _) => doc.transform_layer(i, |m| transform::rotate(m, angle)),
+            (Control::FlipH, false) => doc.transform_layer(i, |m| {
+                let mut m = m.clone();
+                transform::flip_h(&mut m);
+                m
+            }),
+            (Control::FlipV, false) => doc.transform_layer(i, |m| {
+                let mut m = m.clone();
+                transform::flip_v(&mut m);
+                m
+            }),
+            (Control::Resize, false) => doc.transform_layer(i, |m| {
+                transform::resize(m, size_to.0.max(1), size_to.1.max(1))
+            }),
+            (Control::Crop, _) => {
+                let Some(r) = self.crop_rect.take() else {
+                    self.say("Drag over the picture to choose what to keep");
+                    return;
+                };
+                doc.crop(r);
+            }
+            _ => return,
+        }
+        let (w, h) = (doc.w, doc.h);
+        self.record_layers(before);
+        self.touched_all();
+        if whole {
+            self.size_to = (w, h);
+        }
+        self.view = None;
+    }
+
+    // ---- Settings in pills --------------------------------------------
+
+    /// What a number control currently says.
+    pub fn number(&self, c: Control) -> Option<f32> {
+        Some(match c {
+            Control::WandTolerance => self.wand.tolerance as f32,
+            Control::Size => self.paint_opts().size,
+            Control::Hardness => self.paint_opts().hardness * 100.0,
+            Control::Opacity => self.paint_opts().opacity * 100.0,
+            Control::Strength => self.strength * 100.0,
+            Control::Hue => self.hue,
+            Control::Saturation => self.sat * 100.0,
+            Control::Brightness => self.bright * 100.0,
+            Control::TextSize => self.text.size,
+            Control::Angle => self.angle,
+            Control::Width => self.size_to.0 as f32,
+            Control::Height => self.size_to.1 as f32,
+            _ => return None,
+        })
+    }
+
+    fn paint_opts(&self) -> &BrushOpts {
+        if self.tool == Tool::Eraser {
+            &self.eraser
+        } else {
+            &self.brush
+        }
+    }
+
+    fn paint_opts_mut(&mut self) -> &mut BrushOpts {
+        if self.tool == Tool::Eraser {
+            &mut self.eraser
+        } else {
+            &mut self.brush
+        }
+    }
+
+    /// Nudge a number control by `steps` (scroll notches or drag).
+    pub fn nudge(&mut self, c: Control, steps: f32) {
+        let clamp = |v: f32, lo: f32, hi: f32| v.clamp(lo, hi);
+        match c {
+            Control::WandTolerance => {
+                self.wand.tolerance = clamp(self.wand.tolerance as f32 + steps, 0.0, 100.0) as u8
+            }
+            Control::Size => {
+                let o = self.paint_opts_mut();
+                o.size = clamp(o.size + steps, 1.0, 500.0);
+            }
+            Control::Hardness => {
+                let o = self.paint_opts_mut();
+                o.hardness = clamp(o.hardness + steps / 100.0, 0.0, 1.0);
+            }
+            Control::Opacity => {
+                let o = self.paint_opts_mut();
+                o.opacity = clamp(o.opacity + steps / 100.0, 0.01, 1.0);
+            }
+            Control::Strength => self.strength = clamp(self.strength + steps / 100.0, 0.0, 1.0),
+            Control::Hue => self.hue = clamp(self.hue + steps, -180.0, 180.0),
+            Control::Saturation => self.sat = clamp(self.sat + steps / 100.0, -1.0, 1.0),
+            Control::Brightness => self.bright = clamp(self.bright + steps / 100.0, -1.0, 1.0),
+            Control::TextSize => self.text.size = clamp(self.text.size + steps, 4.0, 800.0),
+            Control::Angle => self.angle = clamp(self.angle + steps, -180.0, 180.0),
+            Control::Width | Control::Height => {
+                let Some(doc) = &self.doc else { return };
+                let (lw, lh) = if self.whole {
+                    (doc.w, doc.h)
+                } else {
+                    let l = &doc.layers[doc.current];
+                    (l.image.w, l.image.h)
+                };
+                let (mut w, mut h) = self.size_to;
+                if c == Control::Width {
+                    w = clamp(w as f32 + steps, 1.0, 16384.0) as u32;
+                    if self.lock {
+                        h = ((w as f32 * lh as f32 / lw.max(1) as f32).round() as u32).max(1);
+                    }
+                } else {
+                    h = clamp(h as f32 + steps, 1.0, 16384.0) as u32;
+                    if self.lock {
+                        w = ((h as f32 * lw as f32 / lh.max(1) as f32).round() as u32).max(1);
+                    }
+                }
+                self.size_to = (w, h);
+            }
+            Control::Font => {
+                if self.families.is_empty() {
+                    let f = self.fonts.get_or_insert_with(Fonts::load);
+                    self.families = f.families();
+                }
+                if self.families.is_empty() {
+                    return;
+                }
+                let at = self
+                    .families
+                    .iter()
+                    .position(|f| f == &self.text.family)
+                    .unwrap_or(0) as i64;
+                let n = self.families.len() as i64;
+                let to = (at + steps.signum() as i64).rem_euclid(n);
+                self.text.family = self.families[to as usize].clone();
+            }
+            Control::Colour(which) => {
+                // Scrolling a colour chip turns its hue.
+                let c = self.colour_of(which);
+                let mut lch = colour::to_oklch([c[0], c[1], c[2], 255]);
+                lch[2] += steps.to_radians() * 6.0;
+                let out = colour::from_oklch(lch, 255);
+                self.set_colour(which, [out[0], out[1], out[2]]);
+            }
+            _ => return,
+        }
+        self.after_setting(c);
+    }
+
+    pub fn colour_of(&self, which: ColourFor) -> [u8; 3] {
+        let c = match which {
+            ColourFor::Brush => self.brush.colour,
+            ColourFor::Text => self.text.colour,
+            ColourFor::Tint => return self.tint,
+        };
+        [c[0], c[1], c[2]]
+    }
+
+    fn set_colour(&mut self, which: ColourFor, c: [u8; 3]) {
+        match which {
+            ColourFor::Brush => self.brush.colour = [c[0], c[1], c[2], 255],
+            ColourFor::Text => self.text.colour = [c[0], c[1], c[2], 255],
+            ColourFor::Tint => self.tint = c,
+        }
+        self.after_setting(Control::Colour(which));
+    }
+
+    /// Settings that show at once on the picture.
+    fn after_setting(&mut self, c: Control) {
+        match c {
+            Control::Strength
+            | Control::Hue
+            | Control::Saturation
+            | Control::Brightness
+            | Control::Colour(ColourFor::Tint) => self.preview_recolour(),
+            Control::Font
+            | Control::TextSize
+            | Control::Bold
+            | Control::Italic
+            | Control::Colour(ColourFor::Text) => self.restyle_text(),
+            _ => {}
+        }
+    }
+
+    fn click_control(&mut self, c: Control) -> Vec<Effect> {
+        match c {
+            Control::WandSmooth => self.wand.smooth = !self.wand.smooth,
+            Control::RemoveBackground => self.remove_background(),
+            Control::DeleteSelection => self.delete_selection(),
+            Control::CutToLayer => self.selection_to_layer(true),
+            Control::CopySelection => return self.copy(),
+            Control::SelectNone => self.set_selection(None, false),
+            Control::Colour(w) => {
+                self.swatches = if self.swatches == Some(w) {
+                    None
+                } else {
+                    Some(w)
+                }
+            }
+            Control::Apply => self.apply_recolour(),
+            Control::Bold => {
+                self.text.bold = !self.text.bold;
+                self.after_setting(c);
+            }
+            Control::Italic => {
+                self.text.italic = !self.text.italic;
+                self.after_setting(c);
+            }
+            Control::Font => self.nudge(c, 1.0),
+            Control::WholePicture => {
+                self.whole = !self.whole;
+                self.reset_size_to();
+            }
+            Control::LockAspect => self.lock = !self.lock,
+            Control::RotateLeft
+            | Control::RotateRight
+            | Control::FlipH
+            | Control::FlipV
+            | Control::Angle
+            | Control::Resize
+            | Control::Crop
+            | Control::CanvasSize => self.transform(c),
+            _ => {}
+        }
+        vec![]
+    }
+
+    fn reset_size_to(&mut self) {
+        if let Some(doc) = &self.doc {
+            self.size_to = if self.whole {
+                (doc.w, doc.h)
+            } else {
+                let l = &doc.layers[doc.current];
+                (l.image.w, l.image.h)
+            };
+        }
+    }
+
+    // ---- Layers ------------------------------------------------------------
+
+    fn layer_action(&mut self, i: usize, a: LayerAction) -> Vec<Effect> {
+        self.menu = None;
+        self.finish_pending();
+        let Some(before) = self.snapshot() else {
+            return vec![];
+        };
+        let Some(doc) = &mut self.doc else {
+            return vec![];
+        };
+        if i >= doc.layers.len() {
+            return vec![];
+        }
+        match a {
+            LayerAction::Copy => return vec![Effect::CopyImage(doc.layers[i].image.clone())],
+            LayerAction::Paste => {
+                doc.current = i;
+                return vec![Effect::Paste { as_new: false }];
+            }
+            LayerAction::Duplicate => {
+                doc.duplicate(i);
+            }
+            LayerAction::MergeDown => {
+                if !doc.merge_down(i) {
+                    self.say("Nothing below to merge into");
+                    return vec![];
+                }
+            }
+            LayerAction::Hide => doc.layers[i].visible = !doc.layers[i].visible,
+            LayerAction::Rename => {
+                self.renaming = Some((i, doc.layers[i].name.clone()));
+                return vec![];
+            }
+            LayerAction::Delete => doc.remove_layer(i),
+        }
+        self.record_layers(before);
+        self.touched_all();
+        vec![]
+    }
+
+    fn add_layer(&mut self) {
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        let name = doc.next_name();
+        let i = doc.add_layer(Layer::raster(&name, Image::new(doc.w, doc.h)));
+        self.record_layers(before);
+        self.touched(i, None);
+    }
+
+    fn finish_rename(&mut self) {
+        let Some((i, name)) = self.renaming.take() else {
+            return;
+        };
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        let name = name.trim();
+        if let Some(l) = doc.layers.get_mut(i)
+            && !name.is_empty()
+            && l.name != name
+        {
+            l.name = name.to_string();
+            self.record_layers(before);
+        }
+    }
+
+    // ---- Input -------------------------------------------------------------
+
+    /// Handle `input`; `on` is the bead, pill or menu item under the
+    /// pointer (None: the picture or empty space).
+    pub fn on(&mut self, input: Input, on: Option<Target>) -> Vec<Effect> {
+        match input {
+            Input::Resize(w) => {
+                if self.win != w {
+                    self.win = w;
+                    self.view = None;
+                }
+                vec![]
+            }
+            Input::Move { at } => {
+                self.pointer = at;
+                self.hover = on;
+                self.drag(at);
+                vec![]
+            }
+            Input::Down { at, button, mods } => self.press(at, button, mods, on),
+            Input::Up { at, .. } => {
+                self.release(at);
+                vec![]
+            }
+            Input::Scroll {
+                at,
+                delta,
+                pixels,
+                mods,
+            } => {
+                self.scroll(at, delta, pixels, mods, on);
+                vec![]
+            }
+            Input::Key { key, mods, down } => self.key(key, mods, down),
+            Input::Text(s) => {
+                self.typed(&s);
+                vec![]
+            }
+        }
+    }
+
+    fn typed(&mut self, s: &str) {
+        if let Some((_, name)) = &mut self.renaming {
+            name.extend(s.chars().filter(|c| !c.is_control()));
+            return;
+        }
+        if self.typing.is_some() {
+            let s: String = s.chars().filter(|c| !c.is_control()).collect();
+            if s.is_empty() {
+                return;
+            }
+            self.edit_text(|t, fresh| {
+                if fresh {
+                    t.text.clear();
+                }
+                t.text.push_str(&s);
+            });
+        }
+    }
+
+    fn key(&mut self, key: Key, mods: Mods, down: bool) -> Vec<Effect> {
+        if key == Key::Space && !mods.ctrl {
+            self.space = down;
+            if self.typing.is_none() && self.renaming.is_none() {
+                return vec![];
+            }
+        }
+        if !down {
+            return vec![];
+        }
+        // Writing takes the keys first.
+        if let Some((_, name)) = &mut self.renaming {
+            match key {
+                Key::Enter => self.finish_rename(),
+                Key::Escape => self.renaming = None,
+                Key::Backspace => {
+                    name.pop();
+                }
+                _ => {}
+            }
+            return vec![];
+        }
+        if self.typing.is_some() && !mods.ctrl {
+            match key {
+                Key::Escape => self.stop_typing(),
+                Key::Enter => self.edit_text(|t, fresh| {
+                    if fresh {
+                        t.text.clear();
+                    }
+                    t.text.push('\n');
+                }),
+                Key::Backspace | Key::Delete => self.edit_text(|t, fresh| {
+                    if fresh {
+                        t.text.clear();
+                    } else {
+                        t.text.pop();
+                    }
+                }),
+                // Letters and spaces arrive as Text.
+                _ => {}
+            }
+            return vec![];
+        }
+        if key == Key::Escape {
+            self.menu = None;
+            self.swatches = None;
+            self.crop_rect = None;
+            self.set_selection(None, false);
+            return vec![];
+        }
+        let Some(cmd) = shortcut(&key, mods) else {
+            return vec![];
+        };
+        self.command(cmd)
+    }
+
+    fn command(&mut self, cmd: Command) -> Vec<Effect> {
+        match cmd {
+            Command::Tool(t) => self.set_tool(t),
+            Command::Copy => return self.copy(),
+            Command::Cut => {
+                let fx = self.copy();
+                self.delete_selection();
+                return fx;
+            }
+            Command::Paste => return vec![Effect::Paste { as_new: false }],
+            Command::DeleteSelection => self.delete_selection(),
+            Command::CutToLayer => self.selection_to_layer(true),
+            Command::MergeDown => {
+                if let Some(i) = self.doc.as_ref().map(|d| d.current) {
+                    return self.layer_action(i, LayerAction::MergeDown);
+                }
+            }
+            Command::Undo => self.undo(),
+            Command::Redo => self.redo(),
+            Command::SavePng => return self.picture_action(PicAction::SavePng),
+            Command::Picture(a) => return self.picture_action(a),
+            Command::ZoomIn => self.zoom(1.25, None),
+            Command::ZoomOut => self.zoom(0.8, None),
+            Command::Fit => self.view = None,
+            Command::Actual => {
+                let c = (self.win.0 / 2.0, self.win.1 / 2.0);
+                if let Some(v) = &mut self.view {
+                    v.zoom_at(1.0 / v.zoom, c);
+                }
+            }
+            Command::SelectNone => self.set_selection(None, false),
+        }
+        vec![]
+    }
+
+    fn zoom(&mut self, k: f32, at: Option<(f32, f32)>) {
+        let at = at.unwrap_or((self.win.0 / 2.0, self.win.1 / 2.0));
+        if let Some(v) = &mut self.view {
+            v.zoom_at(k, at);
+        }
+    }
+
+    fn scroll(
+        &mut self,
+        at: (f32, f32),
+        delta: (f32, f32),
+        pixels: bool,
+        mods: Mods,
+        on: Option<Target>,
+    ) {
+        if let Some(Target::Control(c)) = on {
+            let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
+            let step = if mods.shift { 10.0 } else { 1.0 };
+            self.nudge(c, notch.signum() * step);
+            return;
+        }
+        if matches!(
+            on,
+            Some(Target::Layer(_) | Target::LayerUp | Target::LayerDown)
+        ) {
+            let n = self.doc.as_ref().map_or(0, |d| d.layers.len());
+            let d = if delta.1 > 0.0 { -1 } else { 1 };
+            self.layer_first = (self.layer_first as i64 + d).clamp(0, n as i64) as usize;
+            return;
+        }
+        if mods.ctrl {
+            let k = if pixels {
+                (delta.1 / 200.0).exp()
+            } else {
+                1.15f32.powf(delta.1)
+            };
+            self.zoom(k, Some(at));
+        } else if let (Some(v), Some(doc)) = (&mut self.view, &self.doc) {
+            let d = if pixels {
+                delta
+            } else {
+                (delta.0 * 40.0, delta.1 * 40.0)
+            };
+            v.pan_by(d, (doc.w, doc.h), self.win);
+        }
+    }
+
+    fn press(
+        &mut self,
+        at: (f32, f32),
+        button: Button,
+        mods: Mods,
+        on: Option<Target>,
+    ) -> Vec<Effect> {
+        self.pointer = at;
+        if self.renaming.is_some() && !matches!(on, Some(Target::Backing)) {
+            self.finish_rename();
+        }
+        if button == Button::Middle || (button == Button::Primary && self.space) {
+            self.gesture = Gesture::Pan { last: at };
+            return vec![];
+        }
+        if let Some(t) = on {
+            return self.press_target(t, at, button);
+        }
+        if self.menu.take().is_some() || self.swatches.take().is_some() {
+            return vec![];
+        }
+        if button != Button::Primary || self.doc.is_none() {
+            return vec![];
+        }
+        let p = self.pic(at);
+        if mods.alt
+            && matches!(self.tool, Tool::Brush | Tool::Text | Tool::Recolour)
+            && let Some(c) = self.colour_at(p)
+        {
+            let which = match self.tool {
+                Tool::Brush => ColourFor::Brush,
+                Tool::Text => ColourFor::Text,
+                _ => ColourFor::Tint,
+            };
+            self.set_colour(which, c);
+            return vec![];
+        }
+        match self.tool {
+            Tool::Wand => {
+                self.finish_pending();
+                self.wand_at(p, mods.shift);
+            }
+            Tool::Lasso => {
+                self.finish_pending();
+                self.gesture = Gesture::Lasso {
+                    points: vec![p],
+                    add: mods.shift,
+                };
+            }
+            Tool::Brush | Tool::Eraser => {
+                self.finish_pending();
+                let mode = if self.tool == Tool::Brush {
+                    PaintMode::Brush
+                } else {
+                    PaintMode::Eraser
+                };
+                let o = *self.paint_opts();
+                let Some(doc) = &mut self.doc else {
+                    return vec![];
+                };
+                let i = doc.current;
+                let before = doc.layers[i].image.clone();
+                let sel = doc.selection.clone();
+                let stroke = Stroke::begin(&mut doc.layers[i], p, &o, mode, sel.as_ref());
+                let (lx, ly) = (doc.layers[i].x, doc.layers[i].y);
+                if let Some(r) = stroke.touched() {
+                    self.touched(
+                        i,
+                        Some(Rect {
+                            x: r.x - lx,
+                            y: r.y - ly,
+                            ..r
+                        }),
+                    );
+                }
+                self.gesture = Gesture::Stroke {
+                    stroke,
+                    mode,
+                    layer: i,
+                    before,
+                };
+            }
+            Tool::Move => {
+                self.finish_pending();
+                let Some(doc) = &self.doc else { return vec![] };
+                let i = doc.current;
+                let l = &doc.layers[i];
+                let inside = p.0 >= l.x as f32
+                    && p.1 >= l.y as f32
+                    && p.0 < (l.x + l.image.w as i32) as f32
+                    && p.1 < (l.y + l.image.h as i32) as f32;
+                self.gesture = if inside {
+                    Gesture::MoveLayer {
+                        from: p,
+                        start: (l.x, l.y),
+                        layer: i,
+                        before: doc.layers.clone(),
+                    }
+                } else {
+                    Gesture::Pan { last: at }
+                };
+            }
+            Tool::Text => self.start_text_at(p),
+            Tool::Recolour => self.preview_recolour(),
+            Tool::Transform => {
+                self.gesture = Gesture::Crop { from: p, to: p };
+            }
+        }
+        vec![]
+    }
+
+    fn press_target(&mut self, t: Target, at: (f32, f32), button: Button) -> Vec<Effect> {
+        match t {
+            Target::Tool(tool) => self.set_tool(tool),
+            Target::PictureBead => {
+                self.menu = if self.menu == Some(t) { None } else { Some(t) };
+            }
+            Target::Picture(a) | Target::Start(a) => return self.picture_action(a),
+            Target::Layer(i) => {
+                if button == Button::Secondary {
+                    self.menu = Some(Target::Layer(i));
+                } else {
+                    self.finish_pending();
+                    if let Some(doc) = &mut self.doc {
+                        doc.current = i.min(doc.layers.len() - 1);
+                    }
+                    self.reset_size_to();
+                    self.gesture = Gesture::LayerDrag { from: i, y: at.1 };
+                }
+            }
+            Target::LayerPlus => self.add_layer(),
+            Target::LayerUp => self.layer_first = self.layer_first.saturating_sub(1),
+            Target::LayerDown => self.layer_first += 1,
+            Target::LayerMenu(i, a) => return self.layer_action(i, a),
+            Target::Control(c) => {
+                if self.number(c).is_some() {
+                    self.gesture = Gesture::Number {
+                        control: c,
+                        last_x: at.0,
+                    };
+                    if c == Control::Font {
+                        return self.click_control(c);
+                    }
+                    if c == Control::Angle {
+                        return vec![];
+                    }
+                } else {
+                    return self.click_control(c);
+                }
+            }
+            Target::Swatch(which, n) => {
+                let c = SWATCHES[n.min(SWATCHES.len() - 1)];
+                self.set_colour(which, c);
+            }
+            Target::Recent(n) => {
+                if let Some(r) = self.recent.get(n).cloned()
+                    && let Err(e) = self.open_kept(r.id)
+                {
+                    self.say(format!("That picture couldn't be opened: {e}"));
+                }
+            }
+            Target::Forget(n) => {
+                if let Some(r) = self.recent.get(n).cloned() {
+                    self.store.forget(&r.id);
+                    self.recent = self.store.recent();
+                }
+            }
+            Target::Backing => {}
+        }
+        vec![]
+    }
+
+    fn drag(&mut self, at: (f32, f32)) {
+        let p = self.pic(at);
+        let o = *self.paint_opts();
+        match &mut self.gesture {
+            Gesture::None => {}
+            Gesture::Pan { last } => {
+                let d = (at.0 - last.0, at.1 - last.1);
+                *last = at;
+                if let (Some(v), Some(doc)) = (&mut self.view, &self.doc) {
+                    v.pan_by(d, (doc.w, doc.h), self.win);
+                }
+            }
+            Gesture::Stroke {
+                stroke,
+                mode,
+                layer,
+                ..
+            } => {
+                let (mode, layer) = (*mode, *layer);
+                let Some(doc) = &mut self.doc else { return };
+                let sel = doc.selection.clone();
+                let before = stroke.touched();
+                stroke.to(&mut doc.layers[layer], p, &o, mode, sel.as_ref());
+                if let Some(r) = stroke.touched()
+                    && Some(r) != before
+                {
+                    let l = &doc.layers[layer];
+                    let local = Rect {
+                        x: r.x - l.x,
+                        y: r.y - l.y,
+                        ..r
+                    };
+                    self.touched(layer, Some(local));
+                }
+            }
+            Gesture::Lasso { points, .. } => points.push(p),
+            Gesture::MoveLayer {
+                from, start, layer, ..
+            } => {
+                let (dx, dy) = ((p.0 - from.0).round() as i32, (p.1 - from.1).round() as i32);
+                let (layer, start) = (*layer, *start);
+                if let Some(doc) = &mut self.doc {
+                    doc.layers[layer].x = start.0 + dx;
+                    doc.layers[layer].y = start.1 + dy;
+                }
+                self.changed();
+            }
+            Gesture::Crop { to, .. } => *to = p,
+            Gesture::LayerDrag { y, .. } => *y = at.1,
+            Gesture::Number { control, last_x } => {
+                let d = at.0 - *last_x;
+                if d.abs() >= 4.0 {
+                    let c = *control;
+                    *last_x = at.0;
+                    let steps = (d / 4.0).round();
+                    self.nudge(c, steps);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self, at: (f32, f32)) {
+        match std::mem::replace(&mut self.gesture, Gesture::None) {
+            Gesture::Stroke {
+                stroke,
+                layer,
+                before,
+                ..
+            } => {
+                let Some(doc) = &self.doc else { return };
+                if let Some(r) = stroke.touched() {
+                    let l = &doc.layers[layer];
+                    let local = Rect {
+                        x: r.x - l.x,
+                        y: r.y - l.y,
+                        ..r
+                    };
+                    if let Some(local) = local.intersect(l.image.bounds()) {
+                        self.record_pixels(layer, local, before.crop(local));
+                    }
+                }
+            }
+            Gesture::Lasso { points, add } => {
+                if let Some(doc) = &self.doc {
+                    let m = lasso(&points, doc.w, doc.h);
+                    self.set_selection(Some(m), add);
+                }
+            }
+            Gesture::MoveLayer { before, .. } => {
+                if let Some(doc) = &self.doc {
+                    let b = (before, doc.current, (doc.w, doc.h));
+                    if b.0 != doc.layers {
+                        self.record_layers(b);
+                    }
+                }
+            }
+            Gesture::Crop { from, to } => {
+                let (x0, y0) = (
+                    from.0.min(to.0).round() as i32,
+                    from.1.min(to.1).round() as i32,
+                );
+                let (x1, y1) = (
+                    from.0.max(to.0).round() as i32,
+                    from.1.max(to.1).round() as i32,
+                );
+                self.crop_rect = (x1 - x0 >= 2 && y1 - y0 >= 2).then(|| Rect {
+                    x: x0,
+                    y: y0,
+                    w: (x1 - x0) as u32,
+                    h: (y1 - y0) as u32,
+                });
+            }
+            Gesture::LayerDrag { from, y } => {
+                // Dropped on another layer's bead: take its place.
+                let Some(to) = self.layer_drop_target(y) else {
+                    return;
+                };
+                if to != from {
+                    let Some(before) = self.snapshot() else {
+                        return;
+                    };
+                    if let Some(doc) = &mut self.doc {
+                        doc.move_layer(from, to);
+                    }
+                    self.record_layers(before);
+                    self.touched_all();
+                }
+            }
+            _ => {}
+        }
+        let _ = at;
+    }
+
+    /// Which layer's bead is nearest height `y`.
+    fn layer_drop_target(&self, y: f32) -> Option<usize> {
+        let n = self.doc.as_ref()?.layers.len();
+        let slots = crate::ui::layout::layer_beads(self.win, n, self.layer_first);
+        slots
+            .beads
+            .iter()
+            .min_by(|a, b| (a.1.1 - y).abs().total_cmp(&(b.1.1 - y).abs()))
+            .map(|(i, _)| *i)
+    }
+
+    /// The picture's colour at picture pixel `p` (all visible layers).
+    fn colour_at(&self, p: (f32, f32)) -> Option<[u8; 3]> {
+        let doc = self.doc.as_ref()?;
+        let (x, y) = (p.0.floor() as i32, p.1.floor() as i32);
+        if x < 0 || y < 0 || x >= doc.w as i32 || y >= doc.h as i32 {
+            return None;
+        }
+        let mut c = [0u8; 4];
+        for l in doc.layers.iter().filter(|l| l.visible) {
+            let (lx, ly) = (x - l.x, y - l.y);
+            if lx >= 0 && ly >= 0 && (lx as u32) < l.image.w && (ly as u32) < l.image.h {
+                c = crate::doc::compose::over(c, l.image.get(lx as u32, ly as u32));
+            }
+        }
+        Some([c[0], c[1], c[2]])
+    }
+
+    pub fn busy(&self) -> bool {
+        !matches!(self.gesture, Gesture::None)
+    }
+
+    pub fn lasso_points(&self) -> Option<&[(f32, f32)]> {
+        match &self.gesture {
+            Gesture::Lasso { points, .. } => Some(points),
+            _ => None,
+        }
+    }
+
+    pub fn crop_drag(&self) -> Option<((f32, f32), (f32, f32))> {
+        match &self.gesture {
+            Gesture::Crop { from, to } => Some((*from, *to)),
+            _ => None,
+        }
+    }
+
+    pub fn typing_layer(&self) -> Option<usize> {
+        self.typing.as_ref().map(|t| t.layer)
+    }
+
+    pub fn recolouring(&self) -> bool {
+        self.recolouring.is_some()
+    }
+
+    /// Run a test script (debug builds): `wand:x,y`, `delete`,
+    /// `tint:rrggbb,strength`, `cut`, separated by `;`.
+    pub fn run_demo(&mut self, script: &str) -> Result<(), String> {
+        for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let (name, arg) = step.split_once(':').unwrap_or((step, ""));
+            let nums = || -> Vec<f32> {
+                arg.split(',')
+                    .filter_map(|v| v.trim().parse().ok())
+                    .collect()
+            };
+            match name {
+                "wand" => {
+                    let n = nums();
+                    let (x, y) = (*n.first().ok_or("wand:x,y")?, *n.get(1).ok_or("wand:x,y")?);
+                    self.wand_at((x, y), false);
+                }
+                "delete" => self.delete_selection(),
+                "cut" => self.selection_to_layer(true),
+                "removebg" => self.remove_background(),
+                "tint" => {
+                    let (hex, s) = arg.split_once(',').ok_or("tint:rrggbb,strength")?;
+                    let v = u32::from_str_radix(hex.trim_start_matches('#'), 16)
+                        .map_err(|e| e.to_string())?;
+                    self.tint = [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+                    self.strength = s.trim().parse().map_err(|_| "strength")?;
+                    self.preview_recolour();
+                    self.apply_recolour();
+                }
+                "tool" => {
+                    let t = crate::ui::layout::TOOLS
+                        .into_iter()
+                        .find(|t| t.name().to_lowercase().starts_with(arg))
+                        .ok_or("tool:name")?;
+                    self.set_tool(t);
+                }
+                other => return Err(format!("unknown demo step {other}")),
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "editor_tests.rs"]
+mod tests;

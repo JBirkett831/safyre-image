@@ -63,6 +63,7 @@ struct LayerEntry {
     text: Option<TextSpec>,
 }
 
+#[derive(Clone)]
 pub struct Store {
     root: PathBuf,
 }

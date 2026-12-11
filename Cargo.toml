@@ -24,6 +24,7 @@ cosmic-text = "0.19.0"
 serde_json = "1.0.157"
 zbus = "5"
 percent-encoding = "2.3.2"
+resvg = "0.45"
 
 [lints.rust]
 unsafe_code = "deny"

@@ -10,7 +10,7 @@ in vec2 v_uv;
 in vec2 v_pos;            // logical px, origin top left
 out vec4 frag;
 
-uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text, 4 icon, 5 pill, 6 put-in spot, 7 picture
+uniform int kind;        // 0 drop, 1 bead, 2 ring, 3 text/icon mask, 4 icon, 5 pill, 6 put-in spot, 7 picture, 8 colour dot, 9 round picture
 uniform vec2 shape;      // half-size of the shape (logical px)
 uniform float px;        // one physical pixel in logical px
 uniform float glow;      // 0..1: how new it is
@@ -20,6 +20,7 @@ uniform float strength;  // rings: how strong the line is
 uniform float grey;      // text colour
 uniform float selected;  // drops and beads: 1 when carried (a dark ring)
 uniform sampler2D tex;
+uniform vec4 tint;       // colour dots: straight RGBA
 uniform vec4 clip;       // centre and radii of an oval to cut off at (rx 0: none)
 
 // Fade over this many px inside the clip oval's edge.
@@ -168,6 +169,12 @@ void main() {
         // A peeked picture: the user's own, in its own colours
         // (premultiplied already).
         c = texture(tex, v_uv);
+    } else if (kind == 8) {
+        float a = 1.0 - smoothstep(-px * 0.5, px * 0.5, length(v_local) - shape.x);
+        c = vec4(tint.rgb * tint.a, tint.a) * a;
+    } else if (kind == 9) {
+        float a = 1.0 - smoothstep(-px * 0.5, px * 0.5, length(v_local) - shape.x);
+        c = texture(tex, v_uv) * a;
     } else if (kind == 3) {
         float a = texture(tex, v_uv).a;
         c = vec4(vec3(grey), 1.0) * a;

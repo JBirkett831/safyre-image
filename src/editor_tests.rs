@@ -1,0 +1,200 @@
+use super::*;
+use crate::{doc::image::Image, io::store::Store, ui::layout::Tool};
+
+fn ed() -> (Editor, tempfile::TempDir) {
+    let dir = tempfile::tempdir().unwrap();
+    (Editor::new(Store::new(dir.path().to_path_buf())), dir)
+}
+
+fn picture(w: u32, h: u32) -> Image {
+    let mut i = Image::new(w, h);
+    for y in 0..h {
+        for x in 0..w {
+            i.set(x, y, [255, 255, 255, 255]);
+        }
+    }
+    i
+}
+
+fn key(c: char, ctrl: bool, shift: bool) -> Input {
+    Input::Key {
+        key: Key::Char(c),
+        mods: Mods {
+            ctrl,
+            shift,
+            alt: false,
+        },
+        down: true,
+    }
+}
+
+#[test]
+fn shortcut_table() {
+    let m = |ctrl, shift| Mods {
+        ctrl,
+        shift,
+        alt: false,
+    };
+    let k = Key::Char;
+    let cases = [
+        (k('v'), m(false, false), Command::Tool(Tool::Move)),
+        (k('w'), m(false, false), Command::Tool(Tool::Wand)),
+        (k('l'), m(false, false), Command::Tool(Tool::Lasso)),
+        (k('b'), m(false, false), Command::Tool(Tool::Brush)),
+        (k('e'), m(false, false), Command::Tool(Tool::Eraser)),
+        (k('t'), m(false, false), Command::Tool(Tool::Text)),
+        (k('r'), m(false, false), Command::Tool(Tool::Recolour)),
+        (k('c'), m(true, false), Command::Copy),
+        (k('x'), m(true, false), Command::Cut),
+        (k('v'), m(true, false), Command::Paste),
+        (Key::Delete, m(false, false), Command::DeleteSelection),
+        (k('j'), m(true, false), Command::CutToLayer),
+        (k('e'), m(true, false), Command::MergeDown),
+        (k('z'), m(true, false), Command::Undo),
+        (k('z'), m(true, true), Command::Redo),
+        (k('s'), m(true, true), Command::SavePng),
+        (k('o'), m(true, false), Command::Picture(PicAction::Open)),
+        (k('n'), m(true, false), Command::Picture(PicAction::New)),
+        (k('+'), m(false, false), Command::ZoomIn),
+        (k('='), m(false, false), Command::ZoomIn),
+        (k('-'), m(false, false), Command::ZoomOut),
+        (k('0'), m(false, false), Command::Fit),
+        (k('1'), m(false, false), Command::Actual),
+    ];
+    for (key, mods, want) in cases {
+        assert_eq!(shortcut(&key, mods), Some(want), "{key:?} {mods:?}");
+    }
+    assert_eq!(shortcut(&k('q'), m(false, false)), None);
+}
+
+#[test]
+fn save_png_never_overwrites_origin_without_asking() {
+    let (mut e, _d) = ed();
+    e.open_image(
+        picture(4, 4),
+        Some(PathBuf::from("/home/u/Pictures/cat.png")),
+    );
+    match e.save_png_target() {
+        SaveTarget::Ask { name, folder } => {
+            assert_eq!(name, "cat.png");
+            assert_eq!(
+                folder.as_deref(),
+                Some(std::path::Path::new("/home/u/Pictures"))
+            );
+        }
+        t => panic!("{t:?}"),
+    }
+    e.saved_png_to(PathBuf::from("/home/u/Pictures/cat-edit.png"));
+    assert_eq!(
+        e.save_png_target(),
+        SaveTarget::To(PathBuf::from("/home/u/Pictures/cat-edit.png"))
+    );
+    // A pasted picture has no origin: a name is still suggested.
+    let (mut p, _d2) = ed();
+    p.open_image(picture(2, 2), None);
+    assert!(
+        matches!(p.save_png_target(), SaveTarget::Ask { ref name, folder: None } if name == "Untitled.png")
+    );
+}
+
+#[test]
+fn start_screen_lists_recent() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    for _ in 0..2 {
+        let id = store.create(None);
+        store.save(&id, &crate::doc::Doc::new(3, 3), None).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let e = Editor::new(Store::new(dir.path().to_path_buf()));
+    assert!(e.doc.is_none());
+    assert_eq!(e.recent.len(), 2);
+    let scene = crate::ui::build::build(&e, (900.0, 650.0));
+    let targets: Vec<_> = scene.targets.iter().map(|(_, t)| *t).collect();
+    assert!(targets.contains(&Target::Recent(0)) && targets.contains(&Target::Recent(1)));
+    assert!(targets.contains(&Target::Start(PicAction::New)));
+    assert!(targets.contains(&Target::Start(PicAction::Open)));
+    assert!(targets.contains(&Target::Start(PicAction::PasteNew)));
+}
+
+#[test]
+fn second_picture_spawns_process() {
+    let (mut e, _d) = ed();
+    // With nothing open, New makes the picture right here.
+    let fx = e.picture_action(PicAction::New);
+    assert!(fx.is_empty(), "{fx:?}");
+    assert!(e.doc.is_some());
+    for (a, arg) in [(PicAction::New, "--new"), (PicAction::PasteNew, "--paste")] {
+        let fx = e.picture_action(a);
+        assert_eq!(fx, vec![Effect::Spawn(vec![arg.to_string()])], "{a:?}");
+    }
+    // Open asks for files; what comes back opens in new drops.
+    assert_eq!(
+        e.picture_action(PicAction::Open),
+        vec![Effect::PickOpen { as_layer: false }]
+    );
+    let fx = e.opened(vec![PathBuf::from("/a/b.png")], false);
+    assert_eq!(fx, vec![Effect::Spawn(vec!["/a/b.png".to_string()])]);
+    // Add as layer stays in this picture.
+    assert_eq!(
+        e.picture_action(PicAction::AddLayer),
+        vec![Effect::PickOpen { as_layer: true }]
+    );
+}
+
+#[test]
+fn wand_click_then_delete_clears_background() {
+    let (mut e, _d) = ed();
+    let mut img = picture(40, 40);
+    for y in 15..25 {
+        for x in 15..25 {
+            img.set(x, y, [200, 0, 0, 255]);
+        }
+    }
+    e.open_image(img, None);
+    e.run_demo("wand:1,1;delete").unwrap();
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert_eq!(l.image.get(1, 1)[3], 0);
+    assert_eq!(l.image.get(20, 20), [200, 0, 0, 255]);
+    // And it can be undone.
+    e.on(key('z', true, false), None);
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image.get(1, 1)[3], 255);
+}
+
+#[test]
+fn demo_tint_recolours_selection() {
+    let (mut e, _d) = ed();
+    let mut img = picture(20, 20);
+    for y in 5..10 {
+        for x in 5..10 {
+            img.set(x, y, [40, 160, 150, 255]);
+        }
+    }
+    e.open_image(img, None);
+    e.run_demo("wand:6,6;tint:8a2be2,1.0").unwrap();
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    let c = l.image.get(7, 7);
+    assert!(c[2] > c[1], "{c:?} not violet-ish");
+    assert_eq!(l.image.get(0, 0), [255, 255, 255, 255]);
+}
+
+#[test]
+fn bad_demo_is_an_error() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(2, 2), None);
+    assert!(e.run_demo("explode:1").is_err());
+}
+
+#[test]
+fn typing_shortcut_letters_while_writing_text_types() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(50, 50), None);
+    e.set_tool(Tool::Text);
+    e.start_text_at((10.0, 10.0));
+    e.on(Input::Text("bw".into()), None);
+    assert_eq!(e.tool, Tool::Text);
+    match &e.doc.as_ref().unwrap().layers[e.doc.as_ref().unwrap().current].kind {
+        crate::doc::LayerKind::Text(t) => assert_eq!(t.text, "bw"),
+        k => panic!("{k:?}"),
+    }
+}

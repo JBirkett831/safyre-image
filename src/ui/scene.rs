@@ -23,6 +23,34 @@ pub enum Item {
         h: f32,
         alpha: f32,
     },
+    /// A filled circle of one colour (straight RGBA).
+    Dot {
+        x: f32,
+        y: f32,
+        r: f32,
+        rgba: [u8; 4],
+        alpha: f32,
+    },
+    /// A built-in icon, `size` px square, centred; `grey` its shade.
+    Icon {
+        x: f32,
+        y: f32,
+        size: f32,
+        name: &'static str,
+        grey: f32,
+        alpha: f32,
+    },
+    /// A picture the app handed the renderer under `key`, centred and
+    /// `w`×`h`; `round` cuts it to a circle of radius w/2.
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        key: String,
+        round: bool,
+        alpha: f32,
+    },
     /// One line of text, centred on `x`, `y`.
     Label {
         x: f32,
@@ -50,11 +78,20 @@ impl Area {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Scene<T> {
     pub items: Vec<Item>,
     /// Topmost last.
     pub targets: Vec<(Area, T)>,
+}
+
+impl<T> Default for Scene<T> {
+    fn default() -> Scene<T> {
+        Scene {
+            items: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
 }
 
 /// What's under `(x, y)`, topmost first.

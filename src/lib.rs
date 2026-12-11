@@ -3,6 +3,7 @@
 
 pub mod app;
 pub mod doc;
+pub mod editor;
 pub mod io;
 pub mod render;
 pub mod tools;

@@ -6,7 +6,10 @@
 
 pub mod canvas;
 pub mod gpu;
+pub mod icons;
 pub mod text;
+
+use std::collections::HashMap;
 
 use anyhow::{Context as _, anyhow};
 use glow::HasContext;
@@ -33,6 +36,7 @@ struct Uniforms {
     grey: Option<glow::UniformLocation>,
     clip: Option<glow::UniformLocation>,
     selected: Option<glow::UniformLocation>,
+    tint: Option<glow::UniformLocation>,
 }
 
 pub struct Renderer {
@@ -42,6 +46,9 @@ pub struct Renderer {
     u: Uniforms,
     fonts: text::Fonts,
     texts: text::Cache<Option<Tex>>,
+    icons: HashMap<(&'static str, u32), Option<Tex>>,
+    /// Pictures the app handed over (thumbnails), with their version.
+    images: HashMap<String, (u64, Tex)>,
     scale: f32,
 }
 
@@ -100,6 +107,7 @@ impl Renderer {
                 grey: loc("grey"),
                 clip: loc("clip"),
                 selected: loc("selected"),
+                tint: loc("tint"),
             };
             gl.use_program(Some(program));
             gl.uniform_1_i32(loc("tex").as_ref(), 0);
@@ -110,6 +118,8 @@ impl Renderer {
                 u,
                 fonts: text::Fonts::load(),
                 texts: text::Cache::default(),
+                icons: HashMap::new(),
+                images: HashMap::new(),
                 scale: 1.0,
             })
         }
@@ -128,6 +138,50 @@ impl Renderer {
                 }
             });
         }
+    }
+
+    /// Hand over picture `key` at version `version` (straight RGBA); uploaded
+    /// only when the version changes.
+    pub fn put_image(&mut self, key: &str, version: u64, img: &crate::doc::image::Image) {
+        if self.images.get(key).is_some_and(|(g, _)| *g == version) {
+            return;
+        }
+        let raster = text::Raster {
+            width: img.w.max(1),
+            height: img.h.max(1),
+            rgba: if img.px.is_empty() {
+                vec![0; 4]
+            } else {
+                img.px
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| {
+                        let m = |c: u8| ((c as u16 * p[3] as u16 + 127) / 255) as u8;
+                        [m(p[0]), m(p[1]), m(p[2]), p[3]]
+                    })
+                    .collect()
+            },
+        };
+        if let Some(tex) = Self::upload(&self.gl, &raster, 1.0)
+            && let Some((_, old)) = self.images.insert(key.to_string(), (version, tex))
+        {
+            // SAFETY: the texture belongs to this context.
+            unsafe { self.gl.delete_texture(old.tex) }
+        }
+    }
+
+    /// Drop pictures whose key isn't in `keep`.
+    pub fn keep_images(&mut self, keep: &std::collections::HashSet<String>) {
+        let gl = &self.gl;
+        self.images.retain(|k, (_, t)| {
+            let ok = keep.contains(k);
+            if !ok {
+                // SAFETY: the texture belongs to this context.
+                unsafe { gl.delete_texture(t.tex) }
+            }
+            ok
+        });
     }
 
     /// Start a frame: the page colour everywhere.
@@ -172,6 +226,74 @@ impl Renderer {
                 Item::Pill { x, y, w, h, alpha } => {
                     let (hw, hh) = (w / 2.0, h / 2.0);
                     self.set(5, (*x, *y), (hw + 14.0, hh + 14.0), (hw, hh), 0.0, *alpha);
+                    self.quad();
+                }
+                Item::Dot {
+                    x,
+                    y,
+                    r,
+                    rgba,
+                    alpha,
+                } => {
+                    self.set(8, (*x, *y), (r + 2.0, r + 2.0), (*r, *r), 0.0, *alpha);
+                    // SAFETY: as above.
+                    unsafe {
+                        let f = |c: u8| c as f32 / 255.0;
+                        self.gl.uniform_4_f32(
+                            self.u.tint.as_ref(),
+                            f(rgba[0]),
+                            f(rgba[1]),
+                            f(rgba[2]),
+                            f(rgba[3]),
+                        );
+                    }
+                    self.quad();
+                }
+                Item::Icon {
+                    x,
+                    y,
+                    size,
+                    name,
+                    grey,
+                    alpha,
+                } => {
+                    let px = (size * self.scale).round().max(1.0) as u32;
+                    let gl = &self.gl;
+                    let tex = self
+                        .icons
+                        .entry((*name, px))
+                        .or_insert_with(|| {
+                            icons::load(name, px).and_then(|r| Self::upload(gl, &r, 1.0))
+                        })
+                        .as_ref()
+                        .map(|t| t.tex);
+                    let Some(tex) = tex else { continue };
+                    let half = size / 2.0;
+                    self.set(3, (*x, *y), (half, half), (0.0, 0.0), 0.0, *alpha);
+                    // SAFETY: as above.
+                    unsafe {
+                        self.gl.uniform_1_f32(self.u.grey.as_ref(), *grey);
+                    }
+                    self.texture(tex);
+                    self.quad();
+                }
+                Item::Image {
+                    x,
+                    y,
+                    w,
+                    h,
+                    key,
+                    round,
+                    alpha,
+                } => {
+                    let Some((_, t)) = self.images.get(key) else {
+                        continue;
+                    };
+                    let tex = t.tex;
+                    let half = (w / 2.0, h / 2.0);
+                    let kind = if *round { 9 } else { 7 };
+                    self.set(kind, (*x, *y), half, half, 0.0, *alpha);
+                    self.texture(tex);
                     self.quad();
                 }
                 Item::Label {

@@ -320,3 +320,19 @@ fn wand_4000px_under_one_second() {
     assert!(m.count() > 14_000_000);
     assert!(took.as_secs_f32() < 1.0, "took {took:?}");
 }
+
+#[test]
+fn wand_checker_spares_light_skin() {
+    // A fake checkerboard round a light skin-coloured face.
+    let img = fill(120, 120, |x, y| {
+        if dist(x, y, 60.0, 60.0) < 30.0 {
+            [241, 201, 165, 255]
+        } else {
+            checker(10, (0, 0), x, y)
+        }
+    });
+    let m = wand(&img, 3, 3, opts());
+    assert_eq!(at(&m, 60, 60), 0, "the face was taken");
+    assert!(at(&m, 60, 45) < 128);
+    assert!(at(&m, 110, 110) >= 128);
+}

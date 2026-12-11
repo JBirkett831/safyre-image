@@ -128,6 +128,10 @@ impl<'a> Colours<'a> {
     }
 }
 
+/// In a pattern, a pixel must be a mix of its two colours: it gets this
+/// share of the tolerance (light skin sits close to a checker's light grey).
+const PATTERN_SHARE: f32 = 0.5;
+
 /// Side of the square looked at around the click to find a pattern.
 const WINDOW: u32 = 128;
 
@@ -260,7 +264,7 @@ pub fn wand(img: &Image, x: u32, y: u32, o: WandOpts) -> Mask {
             }
             let col = c.at(n);
             let ok = match pat {
-                Some((a, b)) => seg_dist(col, a, b) <= t,
+                Some((a, b)) => seg_dist(col, a, b) <= t * PATTERN_SHARE,
                 None => {
                     let ds = dist(col, seed);
                     ds <= t || (dist(col, from) <= step && ds <= cap)
@@ -324,7 +328,7 @@ fn soften(
             }
             let col = c.at(i);
             let d = match pat {
-                Some((a, b)) => seg_dist(col, a, b),
+                Some((a, b)) => seg_dist(col, a, b) / PATTERN_SHARE,
                 None => {
                     let from = any_side.map(|n| c.at(n)).unwrap_or(seed);
                     dist(col, seed).min(dist(col, from))
