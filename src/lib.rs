@@ -7,3 +7,4 @@ pub mod io;
 pub mod render;
 pub mod tools;
 pub mod ui;
+pub mod view;
