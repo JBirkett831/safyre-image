@@ -335,7 +335,8 @@ enum Gesture {
     Stroke {
         stroke: Stroke,
         mode: PaintMode,
-        layer: usize,
+        /// The layer's id (positions can change).
+        layer: u64,
         before: Arc<Image>,
     },
     Lasso {
@@ -345,7 +346,7 @@ enum Gesture {
     MoveLayer {
         from: (f32, f32),
         start: (i32, i32),
-        layer: usize,
+        layer: u64,
         before: Vec<Layer>,
     },
     Pan {
@@ -487,6 +488,13 @@ impl Editor {
     // ---- Pictures in and out -------------------------------------------
 
     fn start(&mut self, doc: Doc, origin: Option<PathBuf>) {
+        // Whatever was under way belonged to the old picture.
+        self.gesture = Gesture::None;
+        self.typing = None;
+        self.recolouring = None;
+        self.renaming = None;
+        self.menu = None;
+        self.crop_rect = None;
         self.size_to = (doc.w, doc.h);
         self.doc = Some(doc);
         self.id = Some(self.store.create(origin.as_deref()));
@@ -511,6 +519,9 @@ impl Editor {
     /// Carry on with kept picture `id`.
     pub fn open_kept(&mut self, id: Id) -> std::io::Result<()> {
         let (doc, origin) = self.store.load(&id)?;
+        self.gesture = Gesture::None;
+        self.typing = None;
+        self.recolouring = None;
         self.size_to = (doc.w, doc.h);
         self.doc = Some(doc);
         self.id = Some(id);
@@ -601,12 +612,16 @@ impl Editor {
         self.touched(i, None);
     }
 
-    pub fn pasted(&mut self, r: Result<Image, PasteError>, as_new: bool) {
+    pub fn pasted(&mut self, r: Result<Image, PasteError>, as_new: bool) -> Vec<Effect> {
         match r {
+            Ok(_) if as_new && self.doc.is_some() => {
+                return vec![Effect::Spawn(vec!["--paste".into()])];
+            }
             Ok(img) if as_new || self.doc.is_none() => self.open_image(img, None),
             Ok(img) => self.add_image_layer(img, "Pasted"),
             Err(e) => self.say(e.to_string()),
         }
+        vec![]
     }
 
     pub fn save_png_target(&self) -> SaveTarget {
@@ -1506,6 +1521,15 @@ impl Editor {
         let Some(cmd) = shortcut(&key, mods) else {
             return vec![];
         };
+        // Mid-drag, only the view may change: the drag holds on to its layer.
+        if self.busy()
+            && !matches!(
+                cmd,
+                Command::ZoomIn | Command::ZoomOut | Command::Fit | Command::Actual
+            )
+        {
+            return vec![];
+        }
         self.command(cmd)
     }
 
@@ -1656,6 +1680,7 @@ impl Editor {
                 let sel = doc.selection.clone();
                 let stroke = Stroke::begin(&mut doc.layers[i], p, &o, mode, sel.as_ref());
                 let (lx, ly) = (doc.layers[i].x, doc.layers[i].y);
+                let layer = doc.layers[i].id;
                 if let Some(r) = stroke.touched() {
                     self.touched(
                         i,
@@ -1669,7 +1694,7 @@ impl Editor {
                 self.gesture = Gesture::Stroke {
                     stroke,
                     mode,
-                    layer: i,
+                    layer,
                     before,
                 };
             }
@@ -1686,7 +1711,7 @@ impl Editor {
                     Gesture::MoveLayer {
                         from: p,
                         start: (l.x, l.y),
-                        layer: i,
+                        layer: l.id,
                         before: doc.layers.clone(),
                     }
                 } else {
@@ -1781,8 +1806,12 @@ impl Editor {
                 layer,
                 ..
             } => {
-                let (mode, layer) = (*mode, *layer);
+                let (mode, id) = (*mode, *layer);
                 let Some(doc) = &mut self.doc else { return };
+                let Some(layer) = doc.layers.iter().position(|l| l.id == id) else {
+                    self.gesture = Gesture::None;
+                    return;
+                };
                 let sel = doc.selection.clone();
                 let before = stroke.touched();
                 stroke.to(&mut doc.layers[layer], p, &o, mode, sel.as_ref());
@@ -1803,10 +1832,14 @@ impl Editor {
                 from, start, layer, ..
             } => {
                 let (dx, dy) = ((p.0 - from.0).round() as i32, (p.1 - from.1).round() as i32);
-                let (layer, start) = (*layer, *start);
-                if let Some(doc) = &mut self.doc {
-                    doc.layers[layer].x = start.0 + dx;
-                    doc.layers[layer].y = start.1 + dy;
+                let (id, start) = (*layer, *start);
+                if let Some(l) = self
+                    .doc
+                    .as_mut()
+                    .and_then(|d| d.layers.iter_mut().find(|l| l.id == id))
+                {
+                    l.x = start.0 + dx;
+                    l.y = start.1 + dy;
                 }
                 self.changed();
             }
@@ -1833,6 +1866,9 @@ impl Editor {
                 ..
             } => {
                 let Some(doc) = &self.doc else { return };
+                let Some(layer) = doc.layers.iter().position(|l| l.id == layer) else {
+                    return;
+                };
                 if let Some(r) = stroke.touched() {
                     let l = &doc.layers[layer];
                     let local = Rect {

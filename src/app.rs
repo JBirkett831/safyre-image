@@ -67,7 +67,9 @@ pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
             Err(e) => ed.say(e.to_string()),
         },
         Start::New => ed.new_picture(),
-        Start::Paste => ed.pasted(clip::paste_image(&SystemRunner), true),
+        Start::Paste => {
+            ed.pasted(clip::paste_image(&SystemRunner), true);
+        }
         Start::Kept(id) => {
             if let Err(e) = ed.open_kept(Id(id)) {
                 ed.say(format!("That picture couldn't be opened: {e}"));
@@ -341,7 +343,10 @@ impl ApplicationHandler<Msg> for App {
                     }
                 }
             }
-            Msg::Pasted(r, as_new) => self.ed.pasted(r, as_new),
+            Msg::Pasted(r, as_new) => {
+                let fx = self.ed.pasted(r, as_new);
+                self.effects(fx);
+            }
         }
         self.redraw();
     }

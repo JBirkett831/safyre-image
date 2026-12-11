@@ -198,3 +198,75 @@ fn typing_shortcut_letters_while_writing_text_types() {
         k => panic!("{k:?}"),
     }
 }
+
+fn down(at: (f32, f32)) -> Input {
+    Input::Down {
+        at,
+        button: Button::Primary,
+        mods: Mods::default(),
+    }
+}
+
+#[test]
+fn undo_mid_stroke_does_not_panic() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(40, 40), None);
+    e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
+    e.set_tool(Tool::Brush);
+    e.on(down((10.0, 10.0)), None);
+    e.on(key('z', true, false), None);
+    e.on(key('z', true, false), None);
+    e.on(Input::Move { at: (20.0, 20.0) }, None);
+    e.on(
+        Input::Up {
+            at: (20.0, 20.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+}
+
+#[test]
+fn merge_mid_move_does_not_panic() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(40, 40), None);
+    e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
+    e.set_tool(Tool::Move);
+    e.on(down((10.0, 10.0)), None);
+    e.on(key('e', true, false), None);
+    e.on(Input::Move { at: (20.0, 20.0) }, None);
+    e.on(
+        Input::Up {
+            at: (20.0, 20.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+}
+
+#[test]
+fn paste_as_new_with_picture_open_opens_a_new_drop() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    let fx = e.pasted(Ok(picture(2, 2)), true);
+    assert_eq!(fx, vec![Effect::Spawn(vec!["--paste".into()])]);
+    assert_eq!(e.doc.as_ref().unwrap().w, 4, "the open picture stays");
+}
+
+#[test]
+fn new_picture_mid_stroke_ends_the_stroke() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(40, 40), None);
+    e.set_tool(Tool::Brush);
+    e.on(down((10.0, 10.0)), None);
+    e.open_image(picture(5, 5), None);
+    e.on(Input::Move { at: (30.0, 30.0) }, None);
+    e.on(
+        Input::Up {
+            at: (30.0, 30.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+    assert!(!e.busy());
+}
