@@ -117,15 +117,14 @@ pub fn tint(img: &mut Image, area: Option<(&Mask, i32, i32)>, colour: [u8; 3], s
         return;
     }
     let t = to_oklch([colour[0], colour[1], colour[2], 255]);
+    let (ta, tb) = (t[1] * t[2].cos(), t[1] * t[2].sin());
+    // Move the colour (Oklab a, b) straight toward the tint's, keeping
+    // lightness: smooth everywhere, greys and near-greys alike.
     each(img, area, |p, k| {
         let k = k * s;
-        let mut dh = (t[2] - p[2]).rem_euclid(TAU);
-        if dh > TAU / 2.0 {
-            dh -= TAU;
-        }
-        // A grey pixel has no hue of its own: take the tint's.
-        let h = if p[1] < 1e-3 { t[2] } else { p[2] + dh * k };
-        [p[0], p[1] + (t[1] - p[1]) * k, h.rem_euclid(TAU)]
+        let (a, b) = (p[1] * p[2].cos(), p[1] * p[2].sin());
+        let (a, b) = (a + (ta - a) * k, b + (tb - b) * k);
+        [p[0], (a * a + b * b).sqrt(), b.atan2(a).rem_euclid(TAU)]
     });
 }
 
@@ -150,6 +149,88 @@ pub fn hsb(img: &mut Image, area: Option<(&Mask, i32, i32)>, hue_deg: f32, sat: 
             p[2] + (h - p[2]) * k,
         ]
     });
+}
+
+/// Grid points per channel in the recolour lookup.
+const GRID: usize = 49;
+
+/// A recolour worked out once for a grid of colours, then looked up for
+/// every pixel (much quicker than converting each pixel to Oklch).
+pub struct Recolour {
+    lut: Vec<[f32; 3]>,
+}
+
+impl Recolour {
+    pub fn new(colour: [u8; 3], strength: f32, hue_deg: f32, sat: f32, bright: f32) -> Recolour {
+        let mut grid = Image::new((GRID * GRID * GRID) as u32, 1);
+        let at = |i: usize| ((i * 255) as f32 / (GRID - 1) as f32).round() as u8;
+        for r in 0..GRID {
+            for g in 0..GRID {
+                for b in 0..GRID {
+                    let i = (r * GRID + g) * GRID + b;
+                    grid.set(i as u32, 0, [at(r), at(g), at(b), 255]);
+                }
+            }
+        }
+        tint(&mut grid, None, colour, strength);
+        hsb(&mut grid, None, hue_deg, sat, bright);
+        let lut = grid
+            .px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
+            .collect();
+        Recolour { lut }
+    }
+
+    fn look(&self, p: [u8; 4]) -> [f32; 3] {
+        let pos = |c: u8| {
+            let f = c as f32 / 255.0 * (GRID - 1) as f32;
+            let i = (f as usize).min(GRID - 2);
+            (i, f - i as f32)
+        };
+        let ((r, fr), (g, fg), (b, fb)) = (pos(p[0]), pos(p[1]), pos(p[2]));
+        let mut out = [0.0; 3];
+        for (dr, wr) in [(0, 1.0 - fr), (1, fr)] {
+            for (dg, wg) in [(0, 1.0 - fg), (1, fg)] {
+                for (db, wb) in [(0, 1.0 - fb), (1, fb)] {
+                    let w = wr * wg * wb;
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let v = self.lut[((r + dr) * GRID + g + dg) * GRID + b + db];
+                    for c in 0..3 {
+                        out[c] += v[c] * w;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Recolour `img` (alpha kept), as much as `area` chooses each pixel.
+    pub fn apply(&self, img: &mut Image, area: Option<(&Mask, i32, i32)>) {
+        for y in 0..img.h {
+            for x in 0..img.w {
+                let k = coverage(area, x, y);
+                if k <= 0.0 {
+                    continue;
+                }
+                let p = img.get(x, y);
+                if p[3] == 0 {
+                    continue;
+                }
+                let v = self.look(p);
+                let mix = |c: usize| {
+                    (p[c] as f32 + (v[c] - p[c] as f32) * k)
+                        .round()
+                        .clamp(0.0, 255.0) as u8
+                };
+                img.set(x, y, [mix(0), mix(1), mix(2), p[3]]);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -264,5 +345,36 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lut_tests {
+    use super::*;
+    use crate::doc::image::Image;
+
+    #[test]
+    fn lookup_matches_exact_recolour() {
+        let mut exact = Image::new(64, 64);
+        for (i, p) in exact.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [
+                (i * 37 % 256) as u8,
+                (i * 91 % 256) as u8,
+                (i * 53 % 256) as u8,
+                200,
+            ];
+        }
+        let mut fast = exact.clone();
+        tint(&mut exact, None, [138, 43, 226], 0.7);
+        hsb(&mut exact, None, 20.0, 0.2, -0.1);
+        Recolour::new([138, 43, 226], 0.7, 20.0, 0.2, -0.1).apply(&mut fast, None);
+        let worst = exact
+            .px
+            .iter()
+            .zip(&fast.px)
+            .map(|(a, b)| (*a as i32 - *b as i32).abs())
+            .max()
+            .unwrap();
+        assert!(worst <= 6, "off by {worst}");
     }
 }

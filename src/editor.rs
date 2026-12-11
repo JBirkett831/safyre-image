@@ -974,8 +974,8 @@ impl Editor {
             .selection
             .as_ref()
             .map(|m| (m, l.x + rc.rect.x, l.y + rc.rect.y));
-        colour::tint(&mut part, area, self.tint, self.strength);
-        colour::hsb(&mut part, area, self.hue, self.sat, self.bright);
+        colour::Recolour::new(self.tint, self.strength, self.hue, self.sat, self.bright)
+            .apply(&mut part, area);
         l.pixels().paste(&part, rc.rect.x, rc.rect.y);
         let (layer, rect) = (rc.layer, rc.rect);
         self.touched(layer, Some(rect));

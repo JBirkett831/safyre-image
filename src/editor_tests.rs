@@ -397,3 +397,17 @@ fn due_save_carries_layer_versions() {
     let id0 = job.doc.layers[0].id;
     assert!(job.versions.contains_key(&id0));
 }
+
+#[test]
+#[ignore]
+fn recolour_preview_fast_on_big_layer() {
+    let (mut e, _d) = ed();
+    let mut img = Image::new(4000, 4000);
+    for (i, p) in img.px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        *p = [(i % 251) as u8, (i % 241) as u8, (i % 239) as u8, 255];
+    }
+    e.open_image(img, None);
+    let t = std::time::Instant::now();
+    e.run_demo("tint:8a2be2,0.7").unwrap();
+    assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
+}

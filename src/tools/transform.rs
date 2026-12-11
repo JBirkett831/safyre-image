@@ -68,6 +68,47 @@ fn weights(m: u32, n: u32) -> Vec<Vec<(usize, f32)>> {
         .collect()
 }
 
+/// A small picture of `img` fitting in `side`×`side`, made quickly by
+/// averaging a few sampled pixels per output pixel (for beads and the
+/// start screen). Smaller pictures come back as they are.
+pub fn thumb(img: &Image, side: u32) -> Image {
+    let k = side as f32 / img.w.max(img.h).max(1) as f32;
+    if k >= 1.0 {
+        return img.clone();
+    }
+    let (w, h) = (
+        ((img.w as f32 * k).round() as u32).max(1),
+        ((img.h as f32 * k).round() as u32).max(1),
+    );
+    let mut out = Image::new(w, h);
+    // Up to 4×4 samples per output pixel, premultiplied.
+    for y in 0..h {
+        for x in 0..w {
+            let (x0, x1) = (x * img.w / w, ((x + 1) * img.w / w).max(x * img.w / w + 1));
+            let (y0, y1) = (y * img.h / h, ((y + 1) * img.h / h).max(y * img.h / h + 1));
+            let (sx, sy) = (((x1 - x0) / 4).max(1), ((y1 - y0) / 4).max(1));
+            let mut acc = [0u32; 4];
+            let mut n = 0u32;
+            for yy in (y0..y1).step_by(sy as usize) {
+                for xx in (x0..x1).step_by(sx as usize) {
+                    let p = img.get(xx.min(img.w - 1), yy.min(img.h - 1));
+                    let a = p[3] as u32;
+                    for c in 0..3 {
+                        acc[c] += p[c] as u32 * a;
+                    }
+                    acc[3] += a;
+                    n += 1;
+                }
+            }
+            let a = acc[3];
+            let ch = |v: u32| v.checked_div(a).unwrap_or(0) as u8;
+            let px = [ch(acc[0]), ch(acc[1]), ch(acc[2]), (a / n.max(1)) as u8];
+            out.set(x, y, px);
+        }
+    }
+    out
+}
+
 /// `img` at `w`×`h` (each at least 1).
 pub fn resize(img: &Image, w: u32, h: u32) -> Image {
     let (w, h) = (w.max(1), h.max(1));
@@ -425,5 +466,32 @@ mod tests {
         let l = &d.layers[i];
         assert_eq!((l.image.w, l.image.h), (4, 10));
         assert_eq!((l.x, l.y), (43, 47));
+    }
+}
+
+#[cfg(test)]
+mod thumb_tests {
+    use super::*;
+
+    #[test]
+    fn thumb_keeps_colour_and_fits() {
+        let mut img = Image::new(300, 100);
+        for p in img.px.as_chunks_mut::<4>().0 {
+            *p = [10, 200, 30, 255];
+        }
+        let t = thumb(&img, 64);
+        assert_eq!((t.w, t.h), (64, 21));
+        assert_eq!(t.get(10, 10), [10, 200, 30, 255]);
+        let small = Image::new(20, 10);
+        assert_eq!(thumb(&small, 64), small);
+    }
+
+    #[test]
+    #[ignore]
+    fn thumb_fast_on_big_layer() {
+        let img = Image::new(4000, 4000);
+        let t = std::time::Instant::now();
+        thumb(&img, 64);
+        assert!(t.elapsed().as_secs_f32() < 0.1, "took {:?}", t.elapsed());
     }
 }

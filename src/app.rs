@@ -27,7 +27,7 @@ use crate::{
         store::{Id, Store},
     },
     render::{Renderer, canvas::Canvas, gpu::Gpu},
-    tools::transform::resize,
+    tools::transform::thumb,
     ui::{
         build::build,
         scene::{Item, Scene, hit},
@@ -139,19 +139,6 @@ fn mods(m: ModifiersState) -> Mods {
         shift: m.shift_key(),
         alt: m.alt_key(),
     }
-}
-
-/// A picture shrunk to fit `side` (for beads).
-fn small(img: &Image, side: u32) -> Image {
-    let k = side as f32 / img.w.max(img.h).max(1) as f32;
-    if k >= 1.0 {
-        return img.clone();
-    }
-    resize(
-        img,
-        ((img.w as f32 * k).round() as u32).max(1),
-        ((img.h as f32 * k).round() as u32).max(1),
-    )
 }
 
 impl App {
@@ -273,7 +260,7 @@ impl App {
                 if self.thumbs.get(&l.id) != Some(&v)
                     && (!self.ed.busy() || !self.thumbs.contains_key(&l.id))
                 {
-                    renderer.put_image(&key, v, &small(&l.image, THUMB));
+                    renderer.put_image(&key, v, &thumb(&l.image, THUMB));
                     self.thumbs.insert(l.id, v);
                 }
                 keep.insert(key);

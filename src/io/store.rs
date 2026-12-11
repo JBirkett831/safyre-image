@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     doc::{Doc, Layer, LayerKind, compose::flatten},
     io::{load, save},
-    tools::{text::TextSpec, transform::resize},
+    tools::text::TextSpec,
 };
 
 /// Shown when the picture came from nowhere (pasted or new).
@@ -227,16 +227,7 @@ impl Store {
             });
         }
         let flat = flatten(doc);
-        let k = THUMB as f32 / doc.w.max(doc.h).max(1) as f32;
-        let thumb = if k < 1.0 {
-            resize(
-                &flat,
-                (doc.w as f32 * k).round() as u32,
-                (doc.h as f32 * k).round() as u32,
-            )
-        } else {
-            flat
-        };
+        let thumb = crate::tools::transform::thumb(&flat, THUMB);
         write_synced(&tmp.join("thumb.png"), &save::png(&thumb))?;
         let m = Manifest {
             version: 1,
