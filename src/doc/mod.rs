@@ -1,6 +1,7 @@
 //! The picture being edited: a stack of layers.
 
 pub mod compose;
+pub mod history;
 pub mod image;
 pub mod mask;
 pub mod select;
