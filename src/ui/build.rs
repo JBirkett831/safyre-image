@@ -2,7 +2,8 @@
 
 use crate::{
     editor::{
-        ColourFor, Control, Editor, FONT_ROWS, LayerAction, PicAction, SHADE_W, Target, WHEEL_R,
+        ColourFor, Control, Editor, FONT_ROWS, LayerAction, PicAction, SHADE_W, SizeFor, Target,
+        WHEEL_R,
     },
     tools::colour::wheel_spot,
     ui::{
@@ -18,7 +19,7 @@ const FADE_NEAR: f32 = 60.0;
 
 fn icon_of(t: Tool) -> &'static str {
     match t {
-        Tool::Move => "move",
+        Tool::Select => "select",
         Tool::Wand => "wand",
         Tool::Lasso => "lasso",
         Tool::Brush => "brush",
@@ -169,7 +170,14 @@ impl B<'_> {
     }
 }
 
+/// A number row; clicked, it takes a typed value (shown with a cursor).
 fn num(ed: &Editor, c: Control, label: &str, unit: &str) -> (String, Target, bool) {
+    if let Some((e, text)) = &ed.entering
+        && *e == c
+    {
+        let unit = unit.split(" — ").next().unwrap_or(unit);
+        return (format!("{label}  {text}|{unit}"), Target::Control(c), true);
+    }
     let v = ed.number(c).unwrap_or(0.0);
     (
         format!("{label}  {}{unit}", v.round()),
@@ -190,14 +198,21 @@ fn toggle(label: &str, c: Control, on: bool) -> (String, Target, bool) {
 fn tool_rows(ed: &Editor, tool: Tool) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
     let has_sel = ed.doc.as_ref().is_some_and(|d| d.selection.is_some());
     match tool {
-        Tool::Move => (
-            vec![(
-                "Drag the layer · drag outside to pan".into(),
-                Target::Backing,
-                false,
-            )],
-            None,
-        ),
+        Tool::Select => {
+            let mut v = vec![
+                ("Click a layer, drag to move".into(), Target::Backing, false),
+                ("Drag its edges to resize".into(), Target::Backing, false),
+                num(ed, Control::LayerX, "X", " px"),
+                num(ed, Control::LayerY, "Y", " px"),
+            ];
+            if ed.current_text().is_some() {
+                v.push(button("Change text", Control::EditText));
+            }
+            if has_sel {
+                v.push(button("Select none", Control::SelectNone));
+            }
+            (v, None)
+        }
         Tool::Wand | Tool::Lasso => {
             let mut v = vec![];
             if tool == Tool::Wand {
@@ -336,6 +351,7 @@ pub fn build(ed: &Editor, win: (f32, f32)) -> Scene<Target> {
     } else {
         editing(&mut b, win);
     }
+    size_box(&mut b, win);
     if let Some((text, at)) = &ed.note
         && at.elapsed() < crate::editor::NOTE_FOR
     {
@@ -511,6 +527,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
 
     // The chosen tool's pill.
     if ed.menu.is_none()
+        && ed.size_box.is_none()
         && ed.tool_open
         && !ed.hides_pills()
         && let Some(tool) = ed.tool
@@ -557,8 +574,10 @@ fn editing(b: &mut B, win: (f32, f32)) {
         }
         Some(Target::Layer(i)) if i < doc.layers.len() => {
             if let Some((_, p)) = slots.beads.iter().find(|(x, _)| *x == i) {
+                let text_layer = matches!(doc.layers[i].kind, crate::doc::LayerKind::Text(_));
                 let rows = LayerAction::MENU
                     .iter()
+                    .filter(|a| **a != LayerAction::EditText || text_layer)
                     .map(|a| {
                         let text = match a {
                             LayerAction::Copy => "Copy",
@@ -568,6 +587,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
                             LayerAction::Hide if doc.layers[i].visible => "Hide",
                             LayerAction::Hide => "Show",
                             LayerAction::Rename => "Rename",
+                            LayerAction::EditText => "Edit text",
                             LayerAction::Delete => "Delete",
                         };
                         (text.to_string(), Target::LayerMenu(i, *a), false)
@@ -586,6 +606,39 @@ fn editing(b: &mut B, win: (f32, f32)) {
         let c = pill_at(*p, (200.0, 34.0), win);
         b.pill(c, (200.0, 34.0));
         b.label(c.0, c.1, format!("{name}|"), 0.07);
+    }
+}
+
+/// The size box, in the middle: a new picture's size, or the open
+/// picture's new size.
+fn size_box(b: &mut B, win: (f32, f32)) {
+    let ed = b.ed;
+    let Some(sb) = ed.size_box else { return };
+    let title = match sb.kind {
+        SizeFor::New => "New picture",
+        SizeFor::Picture => "Picture size",
+    };
+    let mut rows = vec![
+        (title.to_string(), Target::Backing, false),
+        num(ed, Control::DialogWidth, "Width", " px"),
+        num(ed, Control::DialogHeight, "Height", " px"),
+    ];
+    match sb.kind {
+        SizeFor::New => rows.push(button("Create", Control::DialogCreate)),
+        SizeFor::Picture => {
+            rows.push(toggle("Keep shape", Control::DialogLock, sb.lock));
+            rows.push(button("Scale the picture", Control::DialogScale));
+            rows.push(button("Change canvas size", Control::DialogCanvas));
+        }
+    }
+    rows.push(button("Cancel", Control::DialogCancel));
+    let w = 220.0;
+    let size = (w, rows.len() as f32 * ROW + PAD);
+    let c = (win.0 / 2.0, win.1 / 2.0);
+    b.pill(c, size);
+    let top = c.1 - size.1 / 2.0 + PAD / 2.0 + ROW / 2.0;
+    for (k, (text, t, on)) in rows.into_iter().enumerate() {
+        b.row((c.0, top + k as f32 * ROW), w, text, t, on);
     }
 }
 

@@ -134,6 +134,9 @@ pub enum Effect {
         as_new: bool,
     },
     CopyImage(Image),
+    /// Keep the picture now, then call [`Editor::close_picture`]: back to
+    /// the gallery of kept pictures.
+    ToGallery,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -144,25 +147,31 @@ pub enum PicAction {
     PasteNew,
     SavePng,
     ExportJpeg,
+    PictureSize,
     Undo,
     Redo,
+    Gallery,
 }
 
 impl PicAction {
-    pub const MENU: [PicAction; 8] = [
+    pub const MENU: [PicAction; 10] = [
+        PicAction::Gallery,
         PicAction::New,
         PicAction::Open,
         PicAction::AddLayer,
         PicAction::PasteNew,
         PicAction::SavePng,
         PicAction::ExportJpeg,
+        PicAction::PictureSize,
         PicAction::Undo,
         PicAction::Redo,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            PicAction::New => "New",
+            PicAction::New => "New…",
+            PicAction::PictureSize => "Picture size…",
+            PicAction::Gallery => "Back to gallery",
             PicAction::Open => "Open…",
             PicAction::AddLayer => "Add as layer…",
             PicAction::PasteNew => "Paste as new",
@@ -182,17 +191,20 @@ pub enum LayerAction {
     MergeDown,
     Hide,
     Rename,
+    EditText,
     Delete,
 }
 
 impl LayerAction {
-    pub const MENU: [LayerAction; 7] = [
+    /// (Edit text shows for text layers only.)
+    pub const MENU: [LayerAction; 8] = [
         LayerAction::Copy,
         LayerAction::Paste,
         LayerAction::Duplicate,
         LayerAction::MergeDown,
         LayerAction::Hide,
         LayerAction::Rename,
+        LayerAction::EditText,
         LayerAction::Delete,
     ];
 }
@@ -222,6 +234,15 @@ pub enum Control {
     Strength,
     RemoveTint,
     EditText,
+    LayerX,
+    LayerY,
+    DialogWidth,
+    DialogHeight,
+    DialogLock,
+    DialogCreate,
+    DialogScale,
+    DialogCanvas,
+    DialogCancel,
     Hue,
     Saturation,
     Brightness,
@@ -309,7 +330,7 @@ pub fn shortcut(key: &Key, m: Mods) -> Option<Command> {
         (Key::Char('n'), true, _) => C::Picture(PicAction::New),
         (Key::Char('d'), true, _) => C::SelectNone,
         (Key::Delete | Key::Backspace, false, _) => C::DeleteSelection,
-        (Key::Char('v'), false, _) => C::Tool(Tool::Move),
+        (Key::Char('v'), false, _) => C::Tool(Tool::Select),
         (Key::Char('w'), false, _) => C::Tool(Tool::Wand),
         (Key::Char('l'), false, _) => C::Tool(Tool::Lasso),
         (Key::Char('b'), false, _) => C::Tool(Tool::Brush),
@@ -407,6 +428,24 @@ struct Recolouring {
     before: Image,
 }
 
+/// What the size box is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SizeFor {
+    /// A new blank picture.
+    New,
+    /// The open picture: scaled, or its canvas changed.
+    Picture,
+}
+
+/// The size box: a new picture's size, or the open picture's new size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SizeBox {
+    pub kind: SizeFor,
+    pub w: u32,
+    pub h: u32,
+    pub lock: bool,
+}
+
 /// The font list: what's searched for, and the first match shown.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FontSearch {
@@ -466,6 +505,11 @@ pub struct Editor {
     /// The wheel's colour (hue and saturation kept even at black).
     pub hsv: [f32; 3],
     pub font_search: Option<FontSearch>,
+    /// A number being typed in: which, and the digits so far.
+    pub entering: Option<(Control, String)>,
+    pub size_box: Option<SizeBox>,
+    /// When and where the last press on the picture was (double clicks).
+    last_press: Option<(Instant, (f32, f32))>,
     /// The last change was a tint (so it can be taken off).
     last_tint: bool,
     pub layer_first: usize,
@@ -489,7 +533,7 @@ impl Editor {
             png_to: None,
             view: None,
             win: (960.0, 680.0),
-            tool: Some(Tool::Wand),
+            tool: Some(Tool::Select),
             tool_open: true,
             wand: WandOpts::default(),
             brush: BrushOpts::default(),
@@ -530,6 +574,9 @@ impl Editor {
             picker: None,
             hsv: [0.0, 0.0, 0.0],
             font_search: None,
+            entering: None,
+            size_box: None,
+            last_press: None,
             last_tint: false,
             layer_first: 0,
             hover: None,
@@ -553,6 +600,8 @@ impl Editor {
         self.menu = None;
         self.picker = None;
         self.font_search = None;
+        self.entering = None;
+        self.size_box = None;
         self.last_tint = false;
         self.crop_rect = None;
         self.size_to = (doc.w, doc.h);
@@ -600,7 +649,35 @@ impl Editor {
     }
 
     pub fn new_picture(&mut self) {
-        self.start(Doc::new(NEW_SIZE.0, NEW_SIZE.1), None);
+        self.new_picture_sized(NEW_SIZE);
+    }
+
+    pub fn new_picture_sized(&mut self, (w, h): (u32, u32)) {
+        self.start(Doc::new(w.max(1), h.max(1)), None);
+    }
+
+    /// Put the picture away (it was kept just before) and show the gallery
+    /// of kept pictures.
+    pub fn close_picture(&mut self) {
+        self.finish_pending();
+        self.doc = None;
+        self.id = None;
+        self.claim = None;
+        self.origin = None;
+        self.png_to = None;
+        self.view = None;
+        self.gesture = Gesture::None;
+        self.menu = None;
+        self.picker = None;
+        self.font_search = None;
+        self.entering = None;
+        self.size_box = None;
+        self.renaming = None;
+        self.crop_rect = None;
+        self.changed_at = None;
+        self.history = History::new(HISTORY_BYTES);
+        self.dirty.clear();
+        self.recent = self.store.recent();
     }
 
     pub fn say(&mut self, text: impl Into<String>) {
@@ -751,10 +828,29 @@ impl Editor {
         self.menu = None;
         let open = self.doc.is_some();
         match a {
-            PicAction::New if open => vec![Effect::Spawn(vec!["--new".into()])],
             PicAction::New => {
-                self.new_picture();
+                let (w, h) = self.doc.as_ref().map_or(NEW_SIZE, |d| (d.w, d.h));
+                self.size_box = Some(SizeBox {
+                    kind: SizeFor::New,
+                    w,
+                    h,
+                    lock: false,
+                });
                 vec![]
+            }
+            PicAction::PictureSize if open => {
+                let d = self.doc.as_ref().expect("open");
+                self.size_box = Some(SizeBox {
+                    kind: SizeFor::Picture,
+                    w: d.w,
+                    h: d.h,
+                    lock: true,
+                });
+                vec![]
+            }
+            PicAction::Gallery if open => {
+                self.finish_pending();
+                vec![Effect::ToGallery]
             }
             PicAction::Open => vec![Effect::PickOpen { as_layer: false }],
             PicAction::AddLayer if open => vec![Effect::PickOpen { as_layer: true }],
@@ -1066,6 +1162,7 @@ impl Editor {
     }
 
     pub fn start_text_at(&mut self, p: (f32, f32)) {
+        let was_typing = self.typing.is_some();
         self.finish_pending();
         let Some(before) = self.snapshot() else {
             return;
@@ -1091,6 +1188,12 @@ impl Editor {
                     };
                 }
                 (i, false)
+            }
+            // Clicking off the text being written just finishes it.
+            None if was_typing => return,
+            // New text starts on the picture, never off it.
+            None if p.0 < 0.0 || p.1 < 0.0 || p.0 >= doc.w as f32 || p.1 >= doc.h as f32 => {
+                return;
             }
             None => {
                 let mut l = Layer::raster("Text", Image::new(1, 1));
@@ -1364,6 +1467,81 @@ impl Editor {
         })
     }
 
+    /// A press with the Select tool at screen point `at` (picture point
+    /// `p`): grab the current layer's edge to resize it; else a click off
+    /// the selection lets it go; else the layer there is chosen and moved
+    /// (a double click on text edits it).
+    fn select_press(&mut self, at: (f32, f32), p: (f32, f32)) -> Vec<Effect> {
+        self.finish_pending();
+        let double = self.last_press.is_some_and(|(t, q)| {
+            t.elapsed() < Duration::from_millis(400)
+                && (q.0 - at.0).abs() + (q.1 - at.1).abs() < 8.0
+        });
+        self.last_press = Some((Instant::now(), at));
+        // A double click on text edits it, even near its edge.
+        if double
+            && let Some(i) = self.layer_at(p)
+            && let Some(doc) = &mut self.doc
+            && matches!(doc.layers[i].kind, LayerKind::Text(_))
+        {
+            doc.current = i;
+            self.set_tool(Some(Tool::Text));
+            self.edit_current_text();
+            return vec![];
+        }
+        if let Some(g) = self.grab(at) {
+            self.gesture = g;
+            return vec![];
+        }
+        let Some(doc) = &self.doc else { return vec![] };
+        if let Some(sel) = &doc.selection {
+            let (x, y) = (p.0.floor() as i32, p.1.floor() as i32);
+            let on = x >= 0
+                && y >= 0
+                && (x as u32) < doc.w
+                && (y as u32) < doc.h
+                && sel.get(x as u32, y as u32) > 0;
+            if !on {
+                self.set_selection(None, false);
+                return vec![];
+            }
+        }
+        let Some(i) = self.layer_at(p) else {
+            self.gesture = Gesture::Pan { last: at };
+            return vec![];
+        };
+        let Some(doc) = &mut self.doc else {
+            return vec![];
+        };
+        doc.current = i;
+        let l = &doc.layers[i];
+        self.gesture = Gesture::MoveLayer {
+            from: p,
+            start: (l.x, l.y),
+            layer: l.id,
+            before: doc.layers.clone(),
+        };
+        self.reset_size_to();
+        vec![]
+    }
+
+    /// The layer at picture point `p`: the topmost shown one with paint
+    /// there, else the current one if `p` is inside it.
+    fn layer_at(&self, p: (f32, f32)) -> Option<usize> {
+        let doc = self.doc.as_ref()?;
+        let (x, y) = (p.0.floor() as i32, p.1.floor() as i32);
+        let inside = |l: &Layer| {
+            x >= l.x && y >= l.y && x < l.x + l.image.w as i32 && y < l.y + l.image.h as i32
+        };
+        (0..doc.layers.len())
+            .rev()
+            .find(|&i| {
+                let l = &doc.layers[i];
+                l.visible && inside(l) && l.image.get((x - l.x) as u32, (y - l.y) as u32)[3] > 0
+            })
+            .or_else(|| inside(&doc.layers[doc.current]).then_some(doc.current))
+    }
+
     /// Give layer `id` the place and size `r` (x, y, w, h). A text layer
     /// dragged by a corner keeps its words: its letters grow instead.
     fn resize_layer_to(&mut self, id: u64, handle: (i8, i8), r: [f32; 4]) {
@@ -1405,7 +1583,12 @@ impl Editor {
 
     /// The current layer's edges to show as a dotted line (x, y, w, h).
     pub fn layer_outline(&self) -> Option<[f32; 4]> {
-        if self.tool != Some(Tool::Transform) || self.whole {
+        let shows = match self.tool {
+            Some(Tool::Select) => true,
+            Some(Tool::Transform) => !self.whole,
+            _ => false,
+        };
+        if !shows {
             return None;
         }
         if let Some((_, r)) = self.stretched() {
@@ -1514,6 +1697,13 @@ impl Editor {
             Control::Angle => self.angle,
             Control::Width => self.size_to.0 as f32,
             Control::Height => self.size_to.1 as f32,
+            Control::LayerX | Control::LayerY => {
+                let d = self.doc.as_ref()?;
+                let l = d.layers.get(d.current)?;
+                (if c == Control::LayerX { l.x } else { l.y }) as f32
+            }
+            Control::DialogWidth => self.size_box?.w as f32,
+            Control::DialogHeight => self.size_box?.h as f32,
             _ => return None,
         })
     }
@@ -1580,6 +1770,36 @@ impl Editor {
                     }
                 }
                 self.size_to = (w, h);
+            }
+            Control::LayerX | Control::LayerY => {
+                let Some(before) = self.snapshot() else {
+                    return;
+                };
+                let Some(doc) = &mut self.doc else { return };
+                let l = &mut doc.layers[doc.current];
+                let v = if c == Control::LayerX {
+                    &mut l.x
+                } else {
+                    &mut l.y
+                };
+                *v = (*v as f32 + steps).round().clamp(-100_000.0, 100_000.0) as i32;
+                self.record_layers(before);
+            }
+            Control::DialogWidth | Control::DialogHeight => {
+                let ratio = self.doc.as_ref().map(|d| d.w as f32 / d.h.max(1) as f32);
+                let Some(b) = &mut self.size_box else { return };
+                let lock = b.lock && b.kind == SizeFor::Picture;
+                if c == Control::DialogWidth {
+                    b.w = clamp(b.w as f32 + steps, 1.0, 16384.0) as u32;
+                    if let (true, Some(r)) = (lock, ratio) {
+                        b.h = ((b.w as f32 / r).round() as u32).clamp(1, 16384);
+                    }
+                } else {
+                    b.h = clamp(b.h as f32 + steps, 1.0, 16384.0) as u32;
+                    if let (true, Some(r)) = (lock, ratio) {
+                        b.w = ((b.h as f32 * r).round() as u32).clamp(1, 16384);
+                    }
+                }
             }
             Control::Font => {
                 self.load_families();
@@ -1663,6 +1883,14 @@ impl Editor {
             }
             Control::Apply => self.apply_recolour(),
             Control::RemoveTint => self.remove_tint(),
+            Control::DialogLock => {
+                if let Some(b) = &mut self.size_box {
+                    b.lock = !b.lock;
+                }
+            }
+            Control::DialogCancel => self.size_box = None,
+            Control::DialogCreate => return self.create_from_box(),
+            Control::DialogScale | Control::DialogCanvas => self.size_picture(c),
             Control::EditText => self.edit_current_text(),
             Control::Bold => {
                 self.text.bold = !self.text.bold;
@@ -1689,6 +1917,62 @@ impl Editor {
             _ => {}
         }
         vec![]
+    }
+
+    /// Set a number control to exactly `v` (in the units it shows).
+    pub fn set_number(&mut self, c: Control, v: f32) {
+        if let Some(now) = self.number(c) {
+            self.nudge(c, v - now);
+        }
+    }
+
+    /// Finish typing a number in: the value is used if it reads as one.
+    fn finish_entering(&mut self) {
+        if let Some((c, text)) = self.entering.take()
+            && let Ok(v) = text.trim().parse::<f32>()
+            && v.is_finite()
+        {
+            self.set_number(c, v);
+        }
+    }
+
+    /// The size box's Create: a new picture of that size (in a new drop
+    /// when one is open here).
+    fn create_from_box(&mut self) -> Vec<Effect> {
+        let Some(b) = self.size_box.take() else {
+            return vec![];
+        };
+        if !fits((b.w, b.h)) {
+            self.say(TOO_BIG);
+            return vec![];
+        }
+        if self.doc.is_some() {
+            return vec![Effect::Spawn(vec![
+                "--new".into(),
+                format!("{}x{}", b.w, b.h),
+            ])];
+        }
+        self.new_picture_sized((b.w, b.h));
+        vec![]
+    }
+
+    /// The size box's Scale picture or Change canvas.
+    fn size_picture(&mut self, c: Control) {
+        let Some(b) = self.size_box else { return };
+        let (was_whole, was_to) = (self.whole, self.size_to);
+        (self.whole, self.size_to) = (true, (b.w, b.h));
+        let act = if c == Control::DialogScale {
+            Control::Resize
+        } else {
+            Control::CanvasSize
+        };
+        self.transform(act);
+        self.whole = was_whole;
+        if self.doc.as_ref().is_some_and(|d| (d.w, d.h) == (b.w, b.h)) {
+            self.size_box = None;
+        }
+        self.size_to = was_to;
+        self.reset_size_to();
     }
 
     fn reset_size_to(&mut self) {
@@ -1738,6 +2022,12 @@ impl Editor {
             LayerAction::Hide => doc.layers[i].visible = !doc.layers[i].visible,
             LayerAction::Rename => {
                 self.renaming = Some((i, doc.layers[i].name.clone()));
+                return vec![];
+            }
+            LayerAction::EditText => {
+                doc.current = i;
+                self.set_tool(Some(Tool::Text));
+                self.edit_current_text();
                 return vec![];
             }
             LayerAction::Delete => doc.remove_layer(i),
@@ -1818,6 +2108,13 @@ impl Editor {
     }
 
     fn typed(&mut self, s: &str) {
+        if let Some((_, text)) = &mut self.entering {
+            text.extend(
+                s.chars()
+                    .filter(|c| c.is_ascii_digit() || *c == '.' || *c == '-'),
+            );
+            return;
+        }
         if let Some(fs) = &mut self.font_search {
             fs.query.extend(s.chars().filter(|c| !c.is_control()));
             fs.first = 0;
@@ -1844,7 +2141,11 @@ impl Editor {
     fn key(&mut self, key: Key, mods: Mods, down: bool) -> Vec<Effect> {
         if key == Key::Space && !mods.ctrl {
             self.space = down;
-            if self.typing.is_none() && self.renaming.is_none() {
+            if self.typing.is_none()
+                && self.renaming.is_none()
+                && self.font_search.is_none()
+                && self.entering.is_none()
+            {
                 return vec![];
             }
         }
@@ -1852,6 +2153,17 @@ impl Editor {
             return vec![];
         }
         // Writing takes the keys first.
+        if let Some((_, text)) = &mut self.entering {
+            match key {
+                Key::Enter => self.finish_entering(),
+                Key::Escape => self.entering = None,
+                Key::Backspace | Key::Delete => {
+                    text.pop();
+                }
+                _ => {}
+            }
+            return vec![];
+        }
         if let Some((_, name)) = &mut self.renaming {
             match key {
                 Key::Enter => self.finish_rename(),
@@ -1904,9 +2216,10 @@ impl Editor {
         }
         if key == Key::Escape {
             // First closes what's open; then lets go of the tool.
-            if self.menu.is_some() || self.picker.is_some() {
+            if self.menu.is_some() || self.picker.is_some() || self.size_box.is_some() {
                 self.menu = None;
                 self.picker = None;
+                self.size_box = None;
                 return vec![];
             }
             if !self.busy() {
@@ -2038,6 +2351,11 @@ impl Editor {
         if self.renaming.is_some() && !matches!(on, Some(Target::Backing)) {
             self.finish_rename();
         }
+        if let Some((c, _)) = &self.entering
+            && on != Some(Target::Control(*c))
+        {
+            self.finish_entering();
+        }
         if button == Button::Middle || (button == Button::Primary && self.space) {
             self.gesture = Gesture::Pan { last: at };
             return vec![];
@@ -2046,7 +2364,7 @@ impl Editor {
             return self.press_target(t, at, button);
         }
         let popup = self.picker.is_some() || self.font_search.is_some();
-        if self.menu.take().is_some() || popup {
+        if self.menu.take().is_some() || self.size_box.take().is_some() || popup {
             self.close_popups();
             return vec![];
         }
@@ -2118,26 +2436,7 @@ impl Editor {
                     before,
                 };
             }
-            Tool::Move => {
-                self.finish_pending();
-                let Some(doc) = &self.doc else { return vec![] };
-                let i = doc.current;
-                let l = &doc.layers[i];
-                let inside = p.0 >= l.x as f32
-                    && p.1 >= l.y as f32
-                    && p.0 < (l.x + l.image.w as i32) as f32
-                    && p.1 < (l.y + l.image.h as i32) as f32;
-                self.gesture = if inside {
-                    Gesture::MoveLayer {
-                        from: p,
-                        start: (l.x, l.y),
-                        layer: l.id,
-                        before: doc.layers.clone(),
-                    }
-                } else {
-                    Gesture::Pan { last: at }
-                };
-            }
+            Tool::Select => return self.select_press(at, p),
             Tool::Text => self.start_text_at(p),
             Tool::Recolour => self.preview_recolour(),
             Tool::Transform => {
@@ -2386,6 +2685,12 @@ impl Editor {
                 moved: false,
                 ..
             } => self.transform(Control::Angle),
+            // Other numbers, clicked: type an exact value in.
+            Gesture::Number {
+                control,
+                moved: false,
+                ..
+            } => self.entering = Some((control, String::new())),
             Gesture::LayerDrag { from, y } => {
                 // Dropped on another layer's bead: take its place.
                 let Some(to) = self.layer_drop_target(y) else {
@@ -2471,7 +2776,7 @@ impl Editor {
 
     /// Run a test script (debug builds): `wand:x,y`, `delete`,
     /// `tint:rrggbb,strength`, `cut`, `tool:name`, `wheel` (brush colour
-    /// wheel open), `fonts` (font list open), separated by `;`.
+    /// wheel open), `fonts` (font list open), `size` (picture size box), separated by `;`.
     pub fn run_demo(&mut self, script: &str) -> Result<(), String> {
         for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             let (name, arg) = step.split_once(':').unwrap_or((step, ""));
@@ -2508,6 +2813,9 @@ impl Editor {
                 "wheel" => {
                     self.set_tool(Some(Tool::Brush));
                     self.click_control(Control::Colour(ColourFor::Brush));
+                }
+                "size" => {
+                    self.picture_action(PicAction::PictureSize);
                 }
                 "fonts" => {
                     self.set_tool(Some(Tool::Text));

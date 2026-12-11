@@ -37,7 +37,7 @@ fn shortcut_table() {
     };
     let k = Key::Char;
     let cases = [
-        (k('v'), m(false, false), Command::Tool(Tool::Move)),
+        (k('v'), m(false, false), Command::Tool(Tool::Select)),
         (k('w'), m(false, false), Command::Tool(Tool::Wand)),
         (k('l'), m(false, false), Command::Tool(Tool::Lasso)),
         (k('b'), m(false, false), Command::Tool(Tool::Brush)),
@@ -120,14 +120,13 @@ fn start_screen_lists_recent() {
 #[test]
 fn second_picture_spawns_process() {
     let (mut e, _d) = ed();
-    // With nothing open, New makes the picture right here.
+    // With nothing open, New makes the picture right here (after its size).
     let fx = e.picture_action(PicAction::New);
     assert!(fx.is_empty(), "{fx:?}");
+    press(&mut e, Control::DialogCreate);
     assert!(e.doc.is_some());
-    for (a, arg) in [(PicAction::New, "--new"), (PicAction::PasteNew, "--paste")] {
-        let fx = e.picture_action(a);
-        assert_eq!(fx, vec![Effect::Spawn(vec![arg.to_string()])], "{a:?}");
-    }
+    let fx = e.picture_action(PicAction::PasteNew);
+    assert_eq!(fx, vec![Effect::Spawn(vec!["--paste".to_string()])]);
     // Open asks for files; what comes back opens in new drops.
     assert_eq!(
         e.picture_action(PicAction::Open),
@@ -231,7 +230,7 @@ fn merge_mid_move_does_not_panic() {
     let (mut e, _d) = ed();
     e.open_image(picture(40, 40), None);
     e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
-    e.set_tool(Some(Tool::Move));
+    e.set_tool(Some(Tool::Select));
     e.on(down((10.0, 10.0)), None);
     e.on(key('e', true, false), None);
     e.on(Input::Move { at: (20.0, 20.0) }, None);
@@ -674,4 +673,244 @@ fn dragging_a_layer_corner_resizes_it() {
     // The middle of the layer is not a grip.
     e.on(down((100.0, 50.0)), None);
     assert!(e.stretched().is_none());
+}
+
+fn layer(e: &Editor) -> &crate::doc::Layer {
+    let d = e.doc.as_ref().unwrap();
+    &d.layers[d.current]
+}
+
+fn type_in(e: &mut Editor, c: Control, text: &str) {
+    press(e, c);
+    assert_eq!(
+        e.entering.as_ref().map(|x| x.0),
+        Some(c),
+        "click starts typing"
+    );
+    e.on(Input::Text(text.into()), None);
+    e.on(plain(Key::Enter), None);
+}
+
+#[test]
+fn back_to_gallery_keeps_the_picture_and_shows_it() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(8, 8), None);
+    assert_eq!(
+        e.picture_action(PicAction::Gallery),
+        vec![Effect::ToGallery]
+    );
+    // What the app does: keep it, then close.
+    let job = e.due_save(true).unwrap();
+    e.store
+        .save_with(&job.id, &job.doc, None, &job.versions)
+        .unwrap();
+    e.close_picture();
+    assert!(e.doc.is_none());
+    assert_eq!(e.recent.len(), 1);
+    // Its claim was let go: it opens again here.
+    let id = e.recent[0].id.clone();
+    e.open_kept(id).unwrap();
+    assert_eq!(e.doc.as_ref().unwrap().w, 8);
+}
+
+#[test]
+fn text_is_placed_only_on_the_picture() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(300, 200), None);
+    e.set_tool(Some(Tool::Text));
+    e.start_text_at((380.0, 10.0));
+    e.start_text_at((-3.0, 10.0));
+    assert_eq!(
+        e.doc.as_ref().unwrap().layers.len(),
+        1,
+        "nothing off the picture"
+    );
+    e.start_text_at((10.0, 10.0));
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 2);
+    // Clicking away from the text being written only finishes it.
+    e.start_text_at((280.0, 190.0));
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 2);
+    assert_eq!(e.typing_layer(), None);
+}
+
+#[test]
+fn select_tool_picks_moves_and_lets_go_of_selections() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(100, 100), None);
+    e.view = Some(crate::view::View {
+        zoom: 1.0,
+        pan: (0.0, 0.0),
+    });
+    // A small red layer at (40, 40).
+    let doc = e.doc.as_mut().unwrap();
+    let mut red = crate::doc::Layer::raster("red", picture(10, 10));
+    (red.x, red.y) = (40, 40);
+    doc.add_layer(red);
+    doc.current = 0;
+    e.set_tool(Some(Tool::Select));
+    assert!(e.tool_open);
+    // Click on it: chosen; drag: moved.
+    e.on(down((45.0, 45.0)), None);
+    assert_eq!(e.doc.as_ref().unwrap().current, 1);
+    e.on(Input::Move { at: (55.0, 50.0) }, None);
+    up(&mut e, (55.0, 50.0));
+    assert_eq!((layer(&e).x, layer(&e).y), (50, 45));
+    // Click off it (well inside the background): the background is chosen.
+    e.on(down((20.0, 80.0)), None);
+    up(&mut e, (20.0, 80.0));
+    assert_eq!(e.doc.as_ref().unwrap().current, 0);
+    // With a selection, a click outside it lets it go and nothing else.
+    e.set_tool(Some(Tool::Lasso));
+    e.on(down((10.0, 10.0)), None);
+    for p in [(30.0, 10.0), (30.0, 30.0), (10.0, 30.0)] {
+        e.on(Input::Move { at: p }, None);
+    }
+    up(&mut e, (10.0, 30.0));
+    assert!(e.doc.as_ref().unwrap().selection.is_some());
+    e.set_tool(Some(Tool::Select));
+    e.on(down((60.0, 60.0)), None);
+    up(&mut e, (60.0, 60.0));
+    assert!(e.doc.as_ref().unwrap().selection.is_none());
+    assert_eq!(e.doc.as_ref().unwrap().current, 0);
+    // The chosen layer's edges show and can be dragged.
+    assert!(e.layer_outline().is_some());
+}
+
+#[test]
+fn select_tool_double_click_edits_text() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(200, 100), None);
+    e.view = Some(crate::view::View {
+        zoom: 1.0,
+        pan: (0.0, 0.0),
+    });
+    e.set_tool(Some(Tool::Text));
+    e.start_text_at((20.0, 20.0));
+    e.on(Input::Text("Hello".into()), None);
+    e.on(esc(), None);
+    e.set_tool(Some(Tool::Select));
+    e.doc.as_mut().unwrap().current = 0;
+    // Find a painted pixel of the text to click on.
+    let l = &e.doc.as_ref().unwrap().layers[1];
+    let (px, py) = (0..l.image.h)
+        .flat_map(|y| (0..l.image.w).map(move |x| (x, y)))
+        .find(|&(x, y)| l.image.get(x, y)[3] > 200)
+        .unwrap();
+    let at = (
+        (l.x + px as i32) as f32 + 0.5,
+        (l.y + py as i32) as f32 + 0.5,
+    );
+    e.on(down(at), None);
+    up(&mut e, at);
+    assert_eq!(e.doc.as_ref().unwrap().current, 1);
+    e.on(down(at), None);
+    up(&mut e, at);
+    assert!(e.typing_layer().is_some(), "double click edits the words");
+    e.on(plain(Key::Backspace), None);
+    e.on(Input::Text("!".into()), None);
+    e.on(esc(), None);
+    assert_eq!(e.current_text(), Some("Hell!"));
+}
+
+#[test]
+fn edit_text_from_the_layer_menu() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(100, 60), None);
+    e.set_tool(Some(Tool::Text));
+    e.start_text_at((10.0, 10.0));
+    e.on(Input::Text("Cat".into()), None);
+    e.on(esc(), None);
+    e.set_tool(Some(Tool::Brush));
+    e.on(
+        down((0.0, 0.0)),
+        Some(Target::LayerMenu(1, LayerAction::EditText)),
+    );
+    assert_eq!(e.tool, Some(Tool::Text));
+    e.on(Input::Text("s".into()), None);
+    e.on(esc(), None);
+    assert_eq!(e.current_text(), Some("Cats"));
+}
+
+#[test]
+fn layer_position_typed_in() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(30, 30), None);
+    e.set_tool(Some(Tool::Select));
+    type_in(&mut e, Control::LayerX, "25");
+    type_in(&mut e, Control::LayerY, "-7");
+    assert_eq!((layer(&e).x, layer(&e).y), (25, -7));
+    e.undo();
+    assert_eq!((layer(&e).x, layer(&e).y), (25, 0));
+}
+
+#[test]
+fn brush_size_typed_in_exactly() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(30, 30), None);
+    e.set_tool(Some(Tool::Brush));
+    type_in(&mut e, Control::Size, "40");
+    assert_eq!(e.brush.size, 40.0);
+    // Letters are ignored; Escape leaves it as it was.
+    press(&mut e, Control::Size);
+    e.on(Input::Text("9x".into()), None);
+    e.on(esc(), None);
+    assert_eq!(e.brush.size, 40.0);
+    assert!(e.entering.is_none());
+    e.set_tool(Some(Tool::Eraser));
+    type_in(&mut e, Control::Size, "5");
+    assert_eq!(e.eraser.size, 5.0);
+    // Clicking elsewhere uses what was typed.
+    press(&mut e, Control::Hardness);
+    e.on(Input::Text("30".into()), None);
+    e.on(down((0.0, 0.0)), Some(Target::Control(Control::Opacity)));
+    assert!((e.eraser.hardness - 0.3).abs() < 1e-4);
+}
+
+#[test]
+fn new_picture_of_a_chosen_size() {
+    let (mut e, _d) = ed();
+    e.on(down((0.0, 0.0)), Some(Target::Start(PicAction::New)));
+    assert!(e.size_box.is_some());
+    type_in(&mut e, Control::DialogWidth, "640");
+    type_in(&mut e, Control::DialogHeight, "480");
+    press(&mut e, Control::DialogCreate);
+    let d = e.doc.as_ref().unwrap();
+    assert_eq!((d.w, d.h), (640, 480));
+    // With a picture open, the new one opens in its own drop.
+    e.picture_action(PicAction::New);
+    type_in(&mut e, Control::DialogWidth, "300");
+    let fx = e.on(
+        down((0.0, 0.0)),
+        Some(Target::Control(Control::DialogCreate)),
+    );
+    assert_eq!(
+        fx,
+        vec![Effect::Spawn(vec!["--new".into(), "300x480".into()])]
+    );
+    assert_eq!(e.doc.as_ref().unwrap().w, 640, "this picture stays");
+}
+
+#[test]
+fn open_picture_resized_or_canvas_changed() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(100, 50), None);
+    e.picture_action(PicAction::PictureSize);
+    type_in(&mut e, Control::DialogWidth, "200");
+    assert_eq!(e.size_box.unwrap().h, 100, "keeps the shape");
+    press(&mut e, Control::DialogScale);
+    let d = e.doc.as_ref().unwrap();
+    assert_eq!((d.w, d.h, d.layers[0].image.w), (200, 100, 200));
+    assert!(e.size_box.is_none());
+    e.picture_action(PicAction::PictureSize);
+    press(&mut e, Control::DialogLock);
+    type_in(&mut e, Control::DialogHeight, "300");
+    press(&mut e, Control::DialogCanvas);
+    let d = e.doc.as_ref().unwrap();
+    assert_eq!(
+        (d.w, d.h, d.layers[0].image.h),
+        (200, 300, 100),
+        "canvas only"
+    );
+    e.undo();
+    assert_eq!(e.doc.as_ref().unwrap().h, 100);
 }

@@ -40,7 +40,7 @@ use crate::{
 pub enum Start {
     Nothing,
     File(PathBuf),
-    New,
+    New(Option<(u32, u32)>),
     Paste,
     Kept(String),
 }
@@ -68,7 +68,8 @@ pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
             Ok(img) => ed.open_image(img, Some(p)),
             Err(e) => ed.say(e.to_string()),
         },
-        Start::New => ed.new_picture(),
+        Start::New(None) => ed.new_picture(),
+        Start::New(Some(size)) => ed.new_picture_sized(size),
         Start::Paste => {
             ed.pasted(clip::paste_image(&SystemRunner), true);
         }
@@ -212,6 +213,15 @@ impl App {
                         let _ =
                             proxy.send_event(Msg::Pasted(clip::paste_image(&SystemRunner), as_new));
                     });
+                }
+                Effect::ToGallery => {
+                    if let Some(job) = self.ed.due_save(true) {
+                        self.saver.send(job);
+                    }
+                    // The gallery reads what was just kept.
+                    self.saver.flush();
+                    self.ed.close_picture();
+                    self.thumbs.clear();
                 }
                 Effect::CopyImage(img) => {
                     std::thread::spawn(move || {

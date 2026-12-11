@@ -19,25 +19,41 @@ pub struct Job {
     pub versions: HashMap<u64, u64>,
 }
 
+enum Msg {
+    Job(Job),
+    /// Answer once every save sent before this is written.
+    Flush(Sender<()>),
+}
+
 pub struct Saver {
-    tx: Sender<Job>,
+    tx: Sender<Msg>,
     thread: JoinHandle<()>,
 }
 
 impl Saver {
     /// Start the saving thread; `failed` hears about saves that went wrong.
     pub fn start(store: Store, failed: impl Fn(String) + Send + 'static) -> Saver {
-        let (tx, rx) = channel::<Job>();
+        let (tx, rx) = channel::<Msg>();
         let thread = std::thread::spawn(move || {
-            while let Ok(mut job) = rx.recv() {
+            while let Ok(first) = rx.recv() {
                 // Saves that piled up meanwhile: only the newest counts.
-                while let Ok(newer) = rx.try_recv() {
-                    job = newer;
+                let (mut job, mut acks) = (None, Vec::new());
+                let mut take = |m| match m {
+                    Msg::Job(j) => job = Some(j),
+                    Msg::Flush(a) => acks.push(a),
+                };
+                take(first);
+                while let Ok(m) = rx.try_recv() {
+                    take(m);
                 }
-                if let Err(e) =
-                    store.save_with(&job.id, &job.doc, job.origin.as_deref(), &job.versions)
+                if let Some(job) = job
+                    && let Err(e) =
+                        store.save_with(&job.id, &job.doc, job.origin.as_deref(), &job.versions)
                 {
                     failed(e.to_string());
+                }
+                for a in acks {
+                    let _ = a.send(());
                 }
             }
         });
@@ -45,7 +61,15 @@ impl Saver {
     }
 
     pub fn send(&self, job: Job) {
-        let _ = self.tx.send(job);
+        let _ = self.tx.send(Msg::Job(job));
+    }
+
+    /// Wait (a while at most) until every save sent so far is written.
+    pub fn flush(&self) {
+        let (tx, rx) = channel();
+        if self.tx.send(Msg::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(20));
+        }
     }
 
     /// Wait for the last save to be written.
@@ -72,6 +96,21 @@ mod tests {
             origin: None,
             versions: Default::default(),
         }
+    }
+
+    #[test]
+    fn flush_waits_for_the_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let id = store.create(None);
+        let saver = Saver::start(store.clone(), |e| panic!("save failed: {e}"));
+        saver.send(job(&store, &id, 3));
+        saver.flush();
+        assert_eq!(store.load(&id).unwrap().0.layers.len(), 3);
+        saver.send(job(&store, &id, 2));
+        saver.flush();
+        assert_eq!(store.load(&id).unwrap().0.layers.len(), 2);
+        saver.finish();
     }
 
     #[test]

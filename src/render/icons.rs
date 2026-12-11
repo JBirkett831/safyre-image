@@ -11,6 +11,7 @@ fn body(name: &str) -> Option<&'static str> {
         "move" => {
             "<path d='M12 3v18M3 12h18M12 3l-3 3M12 3l3 3M12 21l-3-3M12 21l3-3M3 12l3-3M3 12l3 3M21 12l-3-3M21 12l-3 3'/>"
         }
+        "select" => "<path d='M6 3l13 7.5-5.5 1.5L10.5 18z'/><path d='M13.5 12l4 6'/>",
         "wand" => {
             "<path d='M4 20L14 10'/><path d='M17 3l.9 2.1L20 6l-2.1.9L17 9l-.9-2.1L14 6l2.1-.9z'/><path d='M8 4v2M7 5h2M20 13v2M19 14h2'/>"
         }
@@ -70,6 +71,7 @@ mod tests {
     fn every_icon_draws() {
         for n in [
             "move",
+            "select",
             "wand",
             "lasso",
             "brush",

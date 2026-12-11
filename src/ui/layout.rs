@@ -16,7 +16,7 @@ const LAYER_SPAN: f32 = 60.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Tool {
-    Move,
+    Select,
     Wand,
     Lasso,
     Brush,
@@ -27,7 +27,7 @@ pub enum Tool {
 }
 
 pub const TOOLS: [Tool; 8] = [
-    Tool::Move,
+    Tool::Select,
     Tool::Wand,
     Tool::Lasso,
     Tool::Brush,
@@ -41,7 +41,7 @@ impl Tool {
     /// The name shown on hover.
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Move => "Move",
+            Tool::Select => "Select",
             Tool::Wand => "Magic wand",
             Tool::Lasso => "Lasso",
             Tool::Brush => "Brush",
@@ -231,7 +231,7 @@ mod tests {
         assert_eq!(
             names,
             [
-                "Move",
+                "Select",
                 "Magic wand",
                 "Lasso",
                 "Brush",

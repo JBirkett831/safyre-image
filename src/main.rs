@@ -1,5 +1,5 @@
 //! `safyre-image [FILE]`: open Safyre Image, with FILE if given.
-//! `--new` starts a new picture, `--paste` one from the clipboard,
+//! `--new [WxH]` starts a new picture, `--paste` one from the clipboard,
 //! `--kept ID` a kept picture (used when opening another picture in its
 //! own drop).
 
@@ -7,12 +7,12 @@ use std::path::PathBuf;
 
 use safyre_image::app::{Start, run};
 
-const USAGE: &str = "usage: safyre-image [FILE | --new | --paste | --kept ID]";
+const USAGE: &str = "usage: safyre-image [FILE | --new [WxH] | --paste | --kept ID]";
 
 fn main() {
     let mut start = Start::Nothing;
     let mut demo = None;
-    let mut args = std::env::args_os().skip(1);
+    let mut args = std::env::args_os().skip(1).peekable();
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("-h" | "--help") => {
@@ -23,7 +23,13 @@ fn main() {
                 println!("safyre-image {}", env!("CARGO_PKG_VERSION"));
                 return;
             }
-            Some("--new") => start = Start::New,
+            Some("--new") => {
+                let size = args.peek().and_then(|a| a.to_str()).and_then(parse_size);
+                if size.is_some() {
+                    args.next();
+                }
+                start = Start::New(size);
+            }
             Some("--paste") => start = Start::Paste,
             Some("--kept") => match args.next().and_then(|a| a.into_string().ok()) {
                 Some(id) => start = Start::Kept(id),
@@ -41,6 +47,13 @@ fn main() {
         eprintln!("safyre-image: {e:#}");
         std::process::exit(1);
     }
+}
+
+/// `1200x800` → (1200, 800), within the largest picture allowed.
+fn parse_size(s: &str) -> Option<(u32, u32)> {
+    let (w, h) = s.split_once(['x', 'X'])?;
+    let (w, h) = (w.trim().parse().ok()?, h.trim().parse().ok()?);
+    (w > 0 && h > 0 && safyre_image::io::load::fits(w, h)).then_some((w, h))
 }
 
 fn fail(why: &str) -> ! {
