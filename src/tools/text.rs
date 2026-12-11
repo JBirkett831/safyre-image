@@ -144,13 +144,7 @@ mod tests {
         let mut f = Fonts::load();
         let img = f.render(&spec("Hello", 32.0));
         assert!(img.w > 40 && img.h > 20, "{}x{}", img.w, img.h);
-        assert!(
-            img.px
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|p| *p == [200, 30, 60, 255])
-        );
+        assert!(img.px.as_chunks::<4>().0.contains(&[200, 30, 60, 255]));
     }
 
     #[test]
