@@ -14,6 +14,7 @@ glutin-winit = "0.5"
 raw-window-handle = "0.6"
 glow = "0.16"
 fontdue = "0.9.5"
+serde = { version = "1", features = ["derive"] }
 
 [lints.rust]
 unsafe_code = "deny"

@@ -2,5 +2,7 @@
 //! tools are beads on the left, layers beads on the right.
 
 pub mod app;
+pub mod doc;
 pub mod render;
+pub mod tools;
 pub mod ui;
