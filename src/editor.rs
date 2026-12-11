@@ -18,7 +18,8 @@ use crate::{
     },
     io::{
         clip::PasteError,
-        store::{Id, Recent, Store},
+        saver::Job,
+        store::{Claim, Id, Recent, Store},
     },
     tools::{
         colour,
@@ -436,6 +437,8 @@ pub struct Editor {
     pub families: Vec<String>,
     pub store: Store,
     pub recent: Vec<Recent>,
+    /// This drop holds the open kept picture.
+    claim: Option<Claim>,
 }
 
 impl Editor {
@@ -493,6 +496,7 @@ impl Editor {
             families: Vec::new(),
             store,
             recent,
+            claim: None,
         }
     }
 
@@ -508,7 +512,9 @@ impl Editor {
         self.crop_rect = None;
         self.size_to = (doc.w, doc.h);
         self.doc = Some(doc);
-        self.id = Some(self.store.create(origin.as_deref()));
+        let id = self.store.create(origin.as_deref());
+        self.claim = self.store.claim(&id).ok();
+        self.id = Some(id);
         self.origin = origin;
         self.png_to = None;
         self.view = None;
@@ -529,7 +535,12 @@ impl Editor {
 
     /// Carry on with kept picture `id`.
     pub fn open_kept(&mut self, id: Id) -> std::io::Result<()> {
+        let claim = self
+            .store
+            .claim(&id)
+            .map_err(|_| std::io::Error::other("it's open in another drop"))?;
         let (doc, origin) = self.store.load(&id)?;
+        self.claim = Some(claim);
         self.gesture = Gesture::None;
         self.typing = None;
         self.recolouring = None;
@@ -574,14 +585,26 @@ impl Editor {
         self.mask_changed = true;
     }
 
-    /// The kept copy is due: the picture to save (and where), when it is.
-    pub fn due_save(&mut self, force: bool) -> Option<(Id, Doc, Option<PathBuf>)> {
+    /// The kept copy is due: the save to make, when it is. Layer pixels are
+    /// shared, so this copy is cheap.
+    pub fn due_save(&mut self, force: bool) -> Option<Job> {
         let at = self.changed_at?;
         if !force && (at.elapsed() < SAVE_AFTER || !matches!(self.gesture, Gesture::None)) {
             return None;
         }
         self.changed_at = None;
-        Some((self.id.clone()?, self.doc.clone()?, self.origin.clone()))
+        let doc = self.doc.clone()?;
+        let versions = doc
+            .layers
+            .iter()
+            .map(|l| (l.id, self.versions.get(&l.id).copied().unwrap_or(0)))
+            .collect();
+        Some(Job {
+            id: self.id.clone()?,
+            doc,
+            origin: self.origin.clone(),
+            versions,
+        })
     }
 
     pub fn opened(&mut self, paths: Vec<PathBuf>, as_layer: bool) -> Vec<Effect> {

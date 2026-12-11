@@ -6,12 +6,21 @@ use crate::doc::{compose::over, image::Image};
 
 /// `img` as a PNG file (see-through parts kept).
 pub fn png(img: &Image) -> Vec<u8> {
+    encode_png(img, png::Compression::Default)
+}
+
+/// Quicker to write, a little bigger: for the app's own kept layers.
+pub fn png_fast(img: &Image) -> Vec<u8> {
+    encode_png(img, png::Compression::Fast)
+}
+
+fn encode_png(img: &Image, level: png::Compression) -> Vec<u8> {
     let mut out = Vec::new();
     {
         let mut e = png::Encoder::new(&mut out, img.w, img.h);
         e.set_color(png::ColorType::Rgba);
         e.set_depth(png::BitDepth::Eight);
-        e.set_compression(png::Compression::Default);
+        e.set_compression(level);
         let mut w = e.write_header().expect("PNG header into memory");
         w.write_image_data(&img.px).expect("PNG data into memory");
     }

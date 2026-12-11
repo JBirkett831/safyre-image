@@ -3,8 +3,13 @@
 //! `pictures/<id>/manifest.json`, `layer-<n>.png`, `thumb.png`.
 
 use std::{
+    collections::HashMap,
     io,
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -63,6 +68,16 @@ struct LayerEntry {
     text: Option<TextSpec>,
 }
 
+/// Holding a kept picture open (see [`Store::claim`]).
+pub struct Claim {
+    _file: std::fs::File,
+}
+
+/// Saves made by this process (names scratch folders apart).
+static SAVES: AtomicU64 = AtomicU64::new(0);
+/// One swap of a saved folder at a time.
+static SWAP: Mutex<()> = Mutex::new(());
+
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
@@ -104,21 +119,101 @@ impl Store {
         Id(format!("{:x}-{:016x}", now.as_millis(), h.finish()))
     }
 
-    /// Keep `doc` as picture `id`: written beside, then swapped in, so a
-    /// crash leaves either the old picture or the new one, never half.
+    /// Keep `doc` as picture `id` (every layer written afresh).
     pub fn save(&self, id: &Id, doc: &Doc, origin: Option<&Path>) -> io::Result<()> {
+        self.write(id, doc, origin, None)
+    }
+
+    /// Keep `doc` as picture `id`, reusing the files of layers whose
+    /// `versions` haven't changed since the last save.
+    pub fn save_with(
+        &self,
+        id: &Id,
+        doc: &Doc,
+        origin: Option<&Path>,
+        versions: &HashMap<u64, u64>,
+    ) -> io::Result<()> {
+        self.write(id, doc, origin, Some(versions))
+    }
+
+    /// Written into a scratch folder of its own, then swapped in (one swap
+    /// at a time), so a crash or a second save leaves either the old
+    /// picture or a new one, never half.
+    fn write(
+        &self,
+        id: &Id,
+        doc: &Doc,
+        origin: Option<&Path>,
+        versions: Option<&HashMap<u64, u64>>,
+    ) -> io::Result<()> {
         if !id.valid() {
             return Err(io::Error::other("bad picture id"));
         }
-        let (main, tmp, old) = (self.dir(id, ""), self.dir(id, ".tmp"), self.dir(id, ".old"));
-        if tmp.exists() {
-            std::fs::remove_dir_all(&tmp)?;
-        }
+        let n = SAVES.fetch_add(1, Ordering::Relaxed);
+        let me = std::process::id();
+        let (main, old) = (self.dir(id, ""), self.dir(id, ".old"));
+        let tmp = self.dir(id, &format!(".tmp.{me}.{n}"));
+        self.clear_stale(id, me);
         std::fs::create_dir_all(&tmp)?;
+        let r = self
+            .fill(&tmp, &main, doc, origin, versions)
+            .and_then(|()| {
+                let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+                if main.exists() {
+                    if old.exists() {
+                        std::fs::remove_dir_all(&old)?;
+                    }
+                    std::fs::rename(&main, &old)?;
+                }
+                std::fs::rename(&tmp, &main)?;
+                if old.exists() {
+                    std::fs::remove_dir_all(&old)?;
+                }
+                Ok(())
+            });
+        if r.is_err() {
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+        r
+    }
+
+    /// Scratch folders left by drops that died mid-save (never this
+    /// process's own: one may be filling right now).
+    fn clear_stale(&self, id: &Id, me: u32) {
+        let Ok(rd) = std::fs::read_dir(self.pictures()) else {
+            return;
+        };
+        let mine = format!("{}.tmp.{me}.", id.0);
+        let any = format!("{}.tmp", id.0);
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&any) && !name.starts_with(&mine) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+
+    fn fill(
+        &self,
+        tmp: &Path,
+        main: &Path,
+        doc: &Doc,
+        origin: Option<&Path>,
+        versions: Option<&HashMap<u64, u64>>,
+    ) -> io::Result<()> {
         let mut layers = Vec::new();
         for (n, l) in doc.layers.iter().enumerate() {
-            let file = format!("layer-{n}.png");
-            write_synced(&tmp.join(&file), &save::png(&l.image))?;
+            let known = versions.and_then(|v| v.get(&l.id));
+            let file = match known {
+                Some(v) => format!("layer-{}-{v}.png", l.id),
+                None => format!("layer-{n}.png"),
+            };
+            // Unchanged since the last save: link the same file.
+            let reused =
+                known.is_some() && std::fs::hard_link(main.join(&file), tmp.join(&file)).is_ok();
+            if !reused {
+                write_synced(&tmp.join(&file), &save::png_fast(&l.image))?;
+            }
             layers.push(LayerEntry {
                 name: l.name.clone(),
                 x: l.x,
@@ -162,18 +257,24 @@ impl Store {
         write_synced(
             &tmp.join("manifest.json"),
             serde_json::to_string_pretty(&m)?.as_bytes(),
-        )?;
-        if main.exists() {
-            if old.exists() {
-                std::fs::remove_dir_all(&old)?;
-            }
-            std::fs::rename(&main, &old)?;
+        )
+    }
+
+    /// Hold picture `id` for this drop: refused while another drop (any
+    /// process) holds it. Let go when the claim is dropped.
+    pub fn claim(&self, id: &Id) -> io::Result<Claim> {
+        if !id.valid() {
+            return Err(io::Error::other("bad picture id"));
         }
-        std::fs::rename(&tmp, &main)?;
-        if old.exists() {
-            std::fs::remove_dir_all(&old)?;
-        }
-        Ok(())
+        std::fs::create_dir_all(self.pictures())?;
+        let f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.pictures().join(format!("{}.lock", id.0)))?;
+        rustix::fs::flock(&f, rustix::fs::FlockOperation::NonBlockingLockExclusive)
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "open in another drop"))?;
+        Ok(Claim { _file: f })
     }
 
     /// The folder holding the last complete save of `id`.
@@ -241,7 +342,7 @@ impl Store {
             .filter_map(|e| {
                 let name = e.file_name().to_string_lossy().into_owned();
                 let id = Id(name.trim_end_matches(".old").to_string());
-                if name.ends_with(".tmp") || !seen.insert(id.0.clone()) {
+                if name.contains(".tmp") || name.ends_with(".lock") || !seen.insert(id.0.clone()) {
                     return None;
                 }
                 let m = Self::manifest(&self.complete(&id)?).ok()?;
@@ -262,9 +363,11 @@ impl Store {
         if !id.valid() {
             return;
         }
-        for s in ["", ".old", ".tmp"] {
+        for s in ["", ".old"] {
             let _ = std::fs::remove_dir_all(self.dir(id, s));
         }
+        self.clear_stale(id, 0);
+        let _ = std::fs::remove_file(self.pictures().join(format!("{}.lock", id.0)));
     }
 
     /// A small flattened preview of `id`.
@@ -440,5 +543,103 @@ mod limit_tests {
         let d = Doc::from_image(Image::new(16400, 2), "wide");
         s.save(&id, &d, None).unwrap();
         assert_eq!(s.load(&id).unwrap().0.layers[0].image.w, 16400);
+    }
+}
+
+#[cfg(test)]
+mod race_tests {
+    use super::*;
+    use crate::doc::{Doc, Layer, image::Image};
+    use std::collections::HashMap;
+
+    fn doc(n: usize, w: u32) -> Doc {
+        let mut d = Doc::from_image(Image::new(w, w), "a");
+        for _ in 1..n {
+            d.add_layer(Layer::raster("b", Image::new(w, w)));
+        }
+        d
+    }
+
+    #[test]
+    fn concurrent_saves_never_break_the_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().to_path_buf());
+        let id = s.create(None);
+        s.save(&id, &doc(2, 64), None).unwrap();
+        let threads: Vec<_> = [2usize, 5]
+            .into_iter()
+            .map(|n| {
+                let (s, id) = (s.clone(), id.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..15 {
+                        s.save(&id, &doc(n, 64), None).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let (d, _) = s.load(&id).unwrap();
+        assert!(d.layers.len() == 2 || d.layers.len() == 5);
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("pictures"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".tmp") || n.ends_with(".old"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn second_claim_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().to_path_buf());
+        let id = s.create(None);
+        let first = s.claim(&id).unwrap();
+        assert!(s.claim(&id).is_err());
+        drop(first);
+        assert!(s.claim(&id).is_ok());
+    }
+
+    #[test]
+    fn unchanged_layers_reuse_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().to_path_buf());
+        let id = s.create(None);
+        let d = doc(2, 32);
+        let mut v: HashMap<u64, u64> = d.layers.iter().map(|l| (l.id, 1)).collect();
+        s.save_with(&id, &d, None, &v).unwrap();
+        let main = dir.path().join("pictures").join(&id.0);
+        let first = format!("layer-{}-1.png", d.layers[0].id);
+        let t0 = std::fs::metadata(main.join(&first))
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        v.insert(d.layers[1].id, 2);
+        s.save_with(&id, &d, None, &v).unwrap();
+        let t1 = std::fs::metadata(main.join(&first))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(t0, t1, "an unchanged layer was written again");
+        assert!(
+            main.join(format!("layer-{}-2.png", d.layers[1].id))
+                .is_file()
+        );
+        assert_eq!(s.load(&id).unwrap().0.layers.len(), 2);
+    }
+
+    #[test]
+    fn recent_ignores_scratch_and_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().to_path_buf());
+        let id = s.create(None);
+        s.save(&id, &doc(1, 4), None).unwrap();
+        let _c = s.claim(&id).unwrap();
+        let p = dir.path().join("pictures");
+        std::fs::create_dir_all(p.join(format!("{}.tmp.1.2", id.0))).unwrap();
+        assert_eq!(s.recent().len(), 1);
     }
 }

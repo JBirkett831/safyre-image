@@ -23,6 +23,7 @@ use crate::{
     io::{
         clip::{self, PasteError, SystemRunner},
         load, portal, save,
+        saver::Saver,
         store::{Id, Store},
     },
     render::{Renderer, canvas::Canvas, gpu::Gpu},
@@ -50,6 +51,7 @@ enum Msg {
     Opened(Option<Vec<PathBuf>>, bool),
     SaveTo(Option<PathBuf>, bool),
     Pasted(Result<Image, PasteError>, bool),
+    SaveFailed(String),
 }
 
 /// How often to look in while idle (notes fading, saving, ants).
@@ -81,9 +83,16 @@ pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
     {
         eprintln!("safyre-image: demo: {e}");
     }
+    let proxy = el.create_proxy();
+    let tell = proxy.clone();
+    let saver = Saver::start(ed.store.clone(), move |e| {
+        eprintln!("safyre-image: couldn't keep the picture: {e}");
+        let _ = tell.send_event(Msg::SaveFailed(e));
+    });
     let mut app = App {
         ed,
-        proxy: el.create_proxy(),
+        saver,
+        proxy,
         gpu: None,
         renderer: None,
         canvas: None,
@@ -94,13 +103,16 @@ pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
         error: None,
     };
     el.run_app(&mut app)?;
-    // Keep the last changes before leaving.
-    if let Some((id, doc, origin)) = app.ed.due_save(true)
-        && let Err(e) = app.ed.store.save(&id, &doc, origin.as_deref())
-    {
-        eprintln!("safyre-image: couldn't keep the picture: {e}");
+    // The window goes at once; the last changes are kept before leaving.
+    app.renderer = None;
+    app.canvas = None;
+    app.gpu = None;
+    if let Some(job) = app.ed.due_save(true) {
+        app.saver.send(job);
     }
-    match app.error {
+    let App { saver, error, .. } = app;
+    saver.finish();
+    match error {
         Some(e) => Err(e),
         None => Ok(()),
     }
@@ -108,6 +120,7 @@ pub fn run(start: Start, demo: Option<String>) -> anyhow::Result<()> {
 
 struct App {
     ed: Editor,
+    saver: Saver,
     proxy: EventLoopProxy<Msg>,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
@@ -343,6 +356,7 @@ impl ApplicationHandler<Msg> for App {
                     }
                 }
             }
+            Msg::SaveFailed(e) => self.ed.say(format!("Couldn't keep the picture: {e}")),
             Msg::Pasted(r, as_new) => {
                 let fx = self.ed.pasted(r, as_new);
                 self.effects(fx);
@@ -379,13 +393,8 @@ impl ApplicationHandler<Msg> for App {
 
     fn new_events(&mut self, el: &ActiveEventLoop, cause: StartCause) {
         if let StartCause::ResumeTimeReached { .. } = cause {
-            if let Some((id, doc, origin)) = self.ed.due_save(false) {
-                let store = self.ed.store.clone();
-                std::thread::spawn(move || {
-                    if let Err(e) = store.save(&id, &doc, origin.as_deref()) {
-                        eprintln!("safyre-image: couldn't keep the picture: {e}");
-                    }
-                });
+            if let Some(job) = self.ed.due_save(false) {
+                self.saver.send(job);
             }
             let showing = self
                 .ed

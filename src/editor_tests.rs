@@ -372,3 +372,28 @@ fn text_too_tall_is_refused() {
     assert!(d.layers[d.current].image.h <= 16384);
     assert!(note(&e).contains("too big"));
 }
+
+#[test]
+fn a_kept_picture_opens_in_one_drop_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path().to_path_buf());
+    let id = store.create(None);
+    store.save(&id, &crate::doc::Doc::new(3, 3), None).unwrap();
+    let mut a = Editor::new(Store::new(dir.path().to_path_buf()));
+    let mut b = Editor::new(Store::new(dir.path().to_path_buf()));
+    assert!(a.open_kept(id.clone()).is_ok());
+    let err = b.open_kept(id.clone()).unwrap_err();
+    assert!(err.to_string().contains("another drop"), "{err}");
+    assert!(b.doc.is_none());
+    drop(a);
+    assert!(b.open_kept(id).is_ok());
+}
+
+#[test]
+fn due_save_carries_layer_versions() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    let job = e.due_save(true).unwrap();
+    let id0 = job.doc.layers[0].id;
+    assert!(job.versions.contains_key(&id0));
+}

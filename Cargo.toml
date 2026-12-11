@@ -25,6 +25,7 @@ serde_json = "1.0.157"
 zbus = "5"
 percent-encoding = "2.3.2"
 resvg = "0.45"
+rustix = { version = "1", features = ["fs"] }
 
 [lints.rust]
 unsafe_code = "deny"
