@@ -250,7 +250,7 @@ impl Store {
                 })
             })
             .collect();
-        out.sort_by(|a, b| b.changed.cmp(&a.changed));
+        out.sort_by_key(|r| std::cmp::Reverse(r.changed));
         out.truncate(RECENT);
         out
     }
