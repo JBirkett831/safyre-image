@@ -278,7 +278,8 @@ impl Canvas {
     }
 
     /// Draw the picture under `view` on a `win` logical window of `phys`
-    /// pixels at `scale`; `time` moves the ants.
+    /// pixels at `scale`; `time` moves the ants. `stretched`: a layer shown
+    /// at another place and size (x, y, w, h) while it's being resized.
     #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
@@ -289,6 +290,7 @@ impl Canvas {
         phys: (u32, u32),
         scale: f32,
         time: f32,
+        stretched: Option<(u64, [f32; 4])>,
     ) {
         let (px, py) = view.pan;
         let (pw, ph) = (doc.w as f32 * view.zoom, doc.h as f32 * view.zoom);
@@ -327,18 +329,12 @@ impl Canvas {
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.tex));
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, filter);
             }
-            let (x, y) = view.to_screen((l.x as f32, l.y as f32));
-            self.quad(
-                gl,
-                1,
-                [
-                    x,
-                    y,
-                    l.image.w as f32 * view.zoom,
-                    l.image.h as f32 * view.zoom,
-                ],
-                1.0,
-            );
+            let [lx, ly, lw, lh] = match stretched {
+                Some((id, r)) if id == l.id => r,
+                _ => [l.x as f32, l.y as f32, l.image.w as f32, l.image.h as f32],
+            };
+            let (x, y) = view.to_screen((lx, ly));
+            self.quad(gl, 1, [x, y, lw * view.zoom, lh * view.zoom], 1.0);
         }
         if let Some(m) = &self.mask {
             // SAFETY: as above.

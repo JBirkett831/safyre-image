@@ -20,13 +20,19 @@ Save PNG, Export JPEG, Undo and Redo.
   copy them to the clipboard. The lasso draws a selection by hand.
 - **Layers:** add, copy, paste, duplicate, merge down, hide, rename,
   delete, and drag to reorder.
-- **Brush and eraser** with size, hardness and opacity.
-- **Recolour:** tint toward a colour, keeping the shading, or turn hue,
+- **Brush and eraser** with size, hardness and opacity. Colors are picked
+  on a color wheel with a dark-to-bright strip under it.
+- **Recolor:** tint toward a color, keeping the shading, or turn hue,
   saturation and brightness. It works on the selection or the whole layer.
-- **Text** in any installed font, size, colour, bold or italic. A text
-  layer stays editable until it's merged.
+  "Remove tint" takes off the tint being tried or the one just applied.
+- **Text** in any installed font (the font list has a search line), size,
+  color, bold or italic. "Change text" rewrites a text layer's words; a
+  text layer stays editable until it's merged.
 - **Transform:** rotate, flip, resize and free-turn a layer or the whole
-  picture; crop and canvas size.
+  picture; crop and canvas size. The layer's edges show as a dotted line:
+  drag a corner to resize it keeping its shape, or an edge to stretch it
+  that way.
+- Clicking a bead whose pill is open closes it.
 - **Zoom and pan:** the picture can be pushed well past the drop's edges,
   so anything under a bead can be brought to the middle.
 - **Saving:** Save PNG keeps see-through parts; Export JPEG lays the
@@ -39,19 +45,20 @@ Nothing here uses the network.
 
 | Key | Does |
 |---|---|
-| V W L B E T R | Move, Wand, Lasso, Brush, Eraser, Text, Recolour |
+| V W L B E T R | Move, Wand, Lasso, Brush, Eraser, Text, Recolor |
 | Ctrl+C / X / V | Copy, cut, paste |
-| Delete | Delete the selection |
+| Delete, Backspace | Delete the selection; with nothing selected, the layer |
 | Ctrl+J | Cut the selection to a new layer |
 | Ctrl+E | Merge down |
-| Ctrl+D, Esc | Select none |
+| Ctrl+D | Select none |
+| Esc | Close an open pill; else select none and put the tool down |
 | Ctrl+Z, Ctrl+Shift+Z | Undo, redo |
 | Ctrl+S / Ctrl+Shift+S | Save PNG |
 | Ctrl+O, Ctrl+N | Open, new |
 | + − 0 1 | Zoom in, out, fit, 100 % |
 | Ctrl+scroll | Zoom at the pointer |
 | Scroll, Space+drag, middle-drag | Pan |
-| Alt+click | Pick a colour from the picture |
+| Alt+click | Pick a color from the picture |
 
 ## Building
 

@@ -2,7 +2,7 @@
 Type=Application
 Name=Safyre Image
 GenericName=Image Editor
-Comment=Edit pictures: layers, magic wand, recolour, text
+Comment=Edit pictures: layers, magic wand, recolor, text
 Exec=safyre-image %f
 Icon=image-x-generic
 Terminal=false

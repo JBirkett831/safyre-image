@@ -47,7 +47,7 @@ impl Tool {
             Tool::Brush => "Brush",
             Tool::Eraser => "Eraser",
             Tool::Text => "Text",
-            Tool::Recolour => "Recolour",
+            Tool::Recolour => "Recolor",
             Tool::Transform => "Transform",
         }
     }
@@ -237,7 +237,7 @@ mod tests {
                 "Brush",
                 "Eraser",
                 "Text",
-                "Recolour",
+                "Recolor",
                 "Transform"
             ]
         );

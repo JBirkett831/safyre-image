@@ -27,7 +27,7 @@ use crate::{
         store::{Id, Store},
     },
     render::{Renderer, canvas::Canvas, gpu::Gpu},
-    tools::transform::thumb,
+    tools::{colour, transform::thumb},
     ui::{
         build::build,
         scene::{Item, Scene, hit},
@@ -252,7 +252,16 @@ impl App {
             if std::mem::take(&mut self.ed.mask_changed) {
                 canvas.set_mask(&renderer.gl, doc.selection.as_ref());
             }
-            canvas.draw(&renderer.gl, doc, &view, win, phys, scale, t * 0.8);
+            canvas.draw(
+                &renderer.gl,
+                doc,
+                &view,
+                win,
+                phys,
+                scale,
+                t * 0.8,
+                self.ed.stretched(),
+            );
             // Layer bead pictures, remade when a layer changed (not mid-stroke).
             for l in &doc.layers {
                 let key = format!("layer:{}", l.id);
@@ -273,6 +282,21 @@ impl App {
                 }
                 keep.insert(key);
             }
+        }
+        // The colour wheel and its strip, made again when they'd look different.
+        if self.ed.picker.is_some() {
+            let [h, s, _] = self.ed.hsv;
+            let side = (2.0 * crate::editor::WHEEL_R * scale).round() as u32;
+            let q = |f: f32| (f * 1000.0).round() as u64;
+            // Always bright: the strip below sets how dark.
+            renderer.put_image("wheel", side as u64, &colour::wheel(side, 1.0));
+            renderer.put_image(
+                "shade",
+                q(h) * 10_000 + q(s),
+                &colour::shade_strip(128, h, s),
+            );
+            keep.insert("wheel".to_string());
+            keep.insert("shade".to_string());
         }
         renderer.keep_images(&keep);
         let mut scene = build(&self.ed, win);
@@ -323,6 +347,31 @@ fn overlays(ed: &Editor, scene: &mut Scene<Target>) {
         dots((b.0, a.1), b);
         dots(b, (a.0, b.1));
         dots((a.0, b.1), a);
+    }
+    // The layer's edges while resizing, with a grip at each corner and edge.
+    if let Some([x, y, w, h]) = ed.layer_outline() {
+        let (a, b) = ((x, y), (x + w, y + h));
+        dots(a, (b.0, a.1));
+        dots((b.0, a.1), b);
+        dots(b, (a.0, b.1));
+        dots((a.0, b.1), a);
+        for gx in [x, x + w / 2.0, x + w] {
+            for gy in [y, y + h / 2.0, y + h] {
+                if gx == x + w / 2.0 && gy == y + h / 2.0 {
+                    continue;
+                }
+                let (sx, sy) = view.to_screen((gx, gy));
+                for (r, rgba) in [(4.5, [17, 17, 17, 255]), (3.0, [255, 255, 255, 255])] {
+                    scene.items.push(Item::Dot {
+                        x: sx,
+                        y: sy,
+                        r,
+                        rgba,
+                        alpha: 1.0,
+                    });
+                }
+            }
+        }
     }
 }
 

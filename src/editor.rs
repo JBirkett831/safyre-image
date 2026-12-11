@@ -23,6 +23,7 @@ use crate::{
     },
     tools::{
         colour,
+        colour::{hsv_to_rgb, rgb_to_hsv, wheel_at},
         lasso::lasso,
         paint::{BrushOpts, PaintMode, Stroke},
         text::{Fonts, TextSpec},
@@ -219,6 +220,8 @@ pub enum Control {
     Opacity,
     Colour(ColourFor),
     Strength,
+    RemoveTint,
+    EditText,
     Hue,
     Saturation,
     Brightness,
@@ -253,7 +256,14 @@ pub enum Target {
     LayerDown,
     LayerMenu(usize, LayerAction),
     Control(Control),
-    Swatch(ColourFor, usize),
+    /// The colour wheel, centred here (logical px).
+    Wheel(ColourFor, i32, i32),
+    /// The dark-to-bright strip: its left end and width (logical px).
+    Shade(ColourFor, i32, i32),
+    /// The font list's search line.
+    FontSearch,
+    /// A font in the list (index into the families).
+    FontPick(usize),
     Start(PicAction),
     Recent(usize),
     Forget(usize),
@@ -323,21 +333,14 @@ pub enum SaveTarget {
     To(PathBuf),
 }
 
-/// The 12 colours of the swatch pill.
-pub const SWATCHES: [[u8; 3]; 12] = [
-    [17, 17, 17],
-    [255, 255, 255],
-    [128, 128, 128],
-    [220, 38, 38],
-    [234, 120, 30],
-    [240, 200, 40],
-    [60, 170, 70],
-    [40, 160, 150],
-    [40, 100, 220],
-    [138, 43, 226],
-    [230, 90, 160],
-    [120, 72, 40],
-];
+/// The colour wheel's radius (logical px).
+pub const WHEEL_R: f32 = 56.0;
+/// The dark-to-bright strip's width (logical px).
+pub const SHADE_W: f32 = 112.0;
+/// Fonts shown at once in the font list.
+pub const FONT_ROWS: usize = 10;
+/// How near (screen px) a layer's edge a press grabs it for resizing.
+pub const GRAB: f32 = 8.0;
 
 /// What a press-and-drag is doing.
 enum Gesture {
@@ -370,6 +373,25 @@ enum Gesture {
         from: usize,
         y: f32,
     },
+    Wheel {
+        which: ColourFor,
+        centre: (f32, f32),
+    },
+    Shade {
+        which: ColourFor,
+        x0: f32,
+        w: f32,
+    },
+    /// Dragging a layer's corner (both of `handle` non-zero) or edge.
+    Resize {
+        layer: u64,
+        /// -1 left/top, 1 right/bottom, 0 not that way.
+        handle: (i8, i8),
+        /// Where the layer was: x, y, w, h (picture px).
+        start: [f32; 4],
+        /// Where it would be now.
+        rect: [f32; 4],
+    },
     Number {
         control: Control,
         last_x: f32,
@@ -383,6 +405,13 @@ struct Recolouring {
     layer: usize,
     rect: Rect,
     before: Image,
+}
+
+/// The font list: what's searched for, and the first match shown.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FontSearch {
+    pub query: String,
+    pub first: usize,
 }
 
 /// Text being typed into a text layer.
@@ -400,7 +429,10 @@ pub struct Editor {
     png_to: Option<PathBuf>,
     pub view: Option<View>,
     pub win: (f32, f32),
-    pub tool: Tool,
+    /// None: no tool (after Escape); the picture only pans.
+    pub tool: Option<Tool>,
+    /// The chosen tool's pill is showing.
+    pub tool_open: bool,
     pub wand: WandOpts,
     pub brush: BrushOpts,
     pub eraser: BrushOpts,
@@ -429,7 +461,13 @@ pub struct Editor {
     pub pointer: (f32, f32),
     pub space: bool,
     pub menu: Option<Target>,
-    pub swatches: Option<ColourFor>,
+    /// The colour wheel is showing for this colour.
+    pub picker: Option<ColourFor>,
+    /// The wheel's colour (hue and saturation kept even at black).
+    pub hsv: [f32; 3],
+    pub font_search: Option<FontSearch>,
+    /// The last change was a tint (so it can be taken off).
+    last_tint: bool,
     pub layer_first: usize,
     pub hover: Option<Target>,
     pub crop_rect: Option<Rect>,
@@ -451,7 +489,8 @@ impl Editor {
             png_to: None,
             view: None,
             win: (960.0, 680.0),
-            tool: Tool::Wand,
+            tool: Some(Tool::Wand),
+            tool_open: true,
             wand: WandOpts::default(),
             brush: BrushOpts::default(),
             eraser: BrushOpts {
@@ -488,7 +527,10 @@ impl Editor {
             pointer: (0.0, 0.0),
             space: false,
             menu: None,
-            swatches: None,
+            picker: None,
+            hsv: [0.0, 0.0, 0.0],
+            font_search: None,
+            last_tint: false,
             layer_first: 0,
             hover: None,
             crop_rect: None,
@@ -509,6 +551,9 @@ impl Editor {
         self.recolouring = None;
         self.renaming = None;
         self.menu = None;
+        self.picker = None;
+        self.font_search = None;
+        self.last_tint = false;
         self.crop_rect = None;
         self.size_to = (doc.w, doc.h);
         self.doc = Some(doc);
@@ -544,6 +589,7 @@ impl Editor {
         self.gesture = Gesture::None;
         self.typing = None;
         self.recolouring = None;
+        self.last_tint = false;
         self.size_to = (doc.w, doc.h);
         self.doc = Some(doc);
         self.id = Some(id);
@@ -765,6 +811,7 @@ impl Editor {
     // ---- Undo ------------------------------------------------------------
 
     fn record_layers(&mut self, before: (Vec<Layer>, usize, (u32, u32))) {
+        self.last_tint = false;
         let Some(doc) = &self.doc else { return };
         self.history.record(Step::Layers {
             before: before.0,
@@ -784,6 +831,7 @@ impl Editor {
     }
 
     fn record_pixels(&mut self, layer: usize, rect: Rect, before: Image) {
+        self.last_tint = false;
         let Some(doc) = &self.doc else { return };
         let after = doc.snapshot_rect(layer, rect);
         self.history.record(Step::Pixels {
@@ -802,6 +850,7 @@ impl Editor {
 
     pub fn undo(&mut self) {
         self.finish_pending();
+        self.last_tint = false;
         if let Some(doc) = &mut self.doc
             && self.history.undo(doc)
         {
@@ -811,6 +860,7 @@ impl Editor {
 
     pub fn redo(&mut self) {
         self.finish_pending();
+        self.last_tint = false;
         if let Some(doc) = &mut self.doc
             && self.history.redo(doc)
         {
@@ -922,14 +972,22 @@ impl Editor {
 
     // ---- Tools -------------------------------------------------------------
 
-    pub fn set_tool(&mut self, t: Tool) {
+    /// Choose tool `t` (None: no tool) and show its pill.
+    pub fn set_tool(&mut self, t: Option<Tool>) {
         if t != self.tool {
             self.finish_pending();
             self.crop_rect = None;
         }
         self.tool = t;
-        self.swatches = None;
+        self.tool_open = t.is_some();
+        self.close_popups();
         self.menu = None;
+    }
+
+    /// Close the colour wheel and the font list.
+    fn close_popups(&mut self) {
+        self.picker = None;
+        self.font_search = None;
     }
 
     fn pic(&self, at: (f32, f32)) -> (f32, f32) {
@@ -985,7 +1043,26 @@ impl Editor {
         if let Some(rc) = self.recolouring.take() {
             self.record_pixels(rc.layer, rc.rect, rc.before);
             (self.hue, self.sat, self.bright) = (0.0, 0.0, 0.0);
+            self.last_tint = true;
         }
+    }
+
+    /// A tint is showing or was the last change, so it can be taken off.
+    pub fn can_remove_tint(&self) -> bool {
+        self.recolouring.is_some() || self.last_tint
+    }
+
+    /// Take off the tint being tried, or the one just applied.
+    fn remove_tint(&mut self) {
+        if let Some(rc) = self.recolouring.take() {
+            if let Some(l) = self.doc.as_mut().and_then(|d| d.layers.get_mut(rc.layer)) {
+                l.pixels().paste(&rc.before, rc.rect.x, rc.rect.y);
+            }
+            self.touched(rc.layer, Some(rc.rect));
+        } else if self.last_tint {
+            self.undo();
+        }
+        self.last_tint = false;
     }
 
     pub fn start_text_at(&mut self, p: (f32, f32)) {
@@ -1032,6 +1109,37 @@ impl Editor {
             fresh,
         });
         self.render_text(layer);
+    }
+
+    /// The words of the current layer, if it is a text layer.
+    pub fn current_text(&self) -> Option<&str> {
+        let doc = self.doc.as_ref()?;
+        match &doc.layers.get(doc.current)?.kind {
+            LayerKind::Text(t) => Some(&t.text),
+            _ => None,
+        }
+    }
+
+    /// Start changing the words of the current text layer.
+    fn edit_current_text(&mut self) {
+        self.finish_pending();
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &self.doc else { return };
+        let i = doc.current;
+        let LayerKind::Text(t) = &doc.layers[i].kind else {
+            return;
+        };
+        self.text = TextSpec {
+            text: String::new(),
+            ..t.clone()
+        };
+        self.typing = Some(Typing {
+            layer: i,
+            before: before.0,
+            fresh: false,
+        });
     }
 
     fn render_text(&mut self, layer: usize) {
@@ -1220,6 +1328,175 @@ impl Editor {
         self.view = None;
     }
 
+    /// The resize gesture for a press at screen point `at` on an edge or
+    /// corner of the current layer.
+    fn grab(&self, at: (f32, f32)) -> Option<Gesture> {
+        let doc = self.doc.as_ref()?;
+        let v = self.view?;
+        let l = doc.layers.get(doc.current)?;
+        let tol = GRAB / v.zoom;
+        let p = v.to_pic(at);
+        let (x0, y0) = (l.x as f32, l.y as f32);
+        let (x1, y1) = (x0 + l.image.w as f32, y0 + l.image.h as f32);
+        if p.0 < x0 - tol || p.0 > x1 + tol || p.1 < y0 - tol || p.1 > y1 + tol {
+            return None;
+        }
+        let side = |v: f32, lo: f32, hi: f32| -> i8 {
+            let (dl, dh) = ((v - lo).abs(), (v - hi).abs());
+            if dl <= tol && dl <= dh {
+                -1
+            } else if dh <= tol {
+                1
+            } else {
+                0
+            }
+        };
+        let handle = (side(p.0, x0, x1), side(p.1, y0, y1));
+        if handle == (0, 0) {
+            return None;
+        }
+        let start = [x0, y0, x1 - x0, y1 - y0];
+        Some(Gesture::Resize {
+            layer: l.id,
+            handle,
+            start,
+            rect: start,
+        })
+    }
+
+    /// Give layer `id` the place and size `r` (x, y, w, h). A text layer
+    /// dragged by a corner keeps its words: its letters grow instead.
+    fn resize_layer_to(&mut self, id: u64, handle: (i8, i8), r: [f32; 4]) {
+        let (w, h) = (r[2] as u32, r[3] as u32);
+        if !fits((w, h)) {
+            self.say(TOO_BIG);
+            return;
+        }
+        let Some(before) = self.snapshot() else {
+            return;
+        };
+        let Some(doc) = &mut self.doc else { return };
+        let Some(i) = doc.layers.iter().position(|l| l.id == id) else {
+            return;
+        };
+        let l = &mut doc.layers[i];
+        let k = w as f32 / l.image.w.max(1) as f32;
+        (l.x, l.y) = (r[0].round() as i32, r[1].round() as i32);
+        let corner = handle.0 != 0 && handle.1 != 0;
+        if let (LayerKind::Text(spec), true) = (&mut l.kind, corner) {
+            spec.size = (spec.size * k).clamp(4.0, 800.0);
+            self.render_text(i);
+        } else {
+            l.image = Arc::new(transform::resize(&l.image, w, h));
+            l.kind = LayerKind::Raster;
+        }
+        self.record_layers(before);
+        self.touched_all();
+        self.reset_size_to();
+    }
+
+    /// The layer being resized and where it would be now (x, y, w, h).
+    pub fn stretched(&self) -> Option<(u64, [f32; 4])> {
+        match &self.gesture {
+            Gesture::Resize { layer, rect, .. } => Some((*layer, *rect)),
+            _ => None,
+        }
+    }
+
+    /// The current layer's edges to show as a dotted line (x, y, w, h).
+    pub fn layer_outline(&self) -> Option<[f32; 4]> {
+        if self.tool != Some(Tool::Transform) || self.whole {
+            return None;
+        }
+        if let Some((_, r)) = self.stretched() {
+            return Some(r);
+        }
+        let doc = self.doc.as_ref()?;
+        let l = doc.layers.get(doc.current)?;
+        Some([l.x as f32, l.y as f32, l.image.w as f32, l.image.h as f32])
+    }
+
+    // ---- Colour wheel and fonts -------------------------------------------
+
+    /// Set colour `which` from the wheel centred at `c`, pressed at `at`.
+    fn pick_wheel(&mut self, which: ColourFor, c: (f32, f32), at: (f32, f32)) {
+        let (h, s) = wheel_at(((at.0 - c.0) / WHEEL_R, (at.1 - c.1) / WHEEL_R));
+        // From black, a hue would stay black: go to full brightness.
+        if self.hsv[2] < 0.1 {
+            self.hsv[2] = 1.0;
+        }
+        (self.hsv[0], self.hsv[1]) = (h, s);
+        self.set_colour(which, hsv_to_rgb(self.hsv));
+    }
+
+    /// Set colour `which`'s brightness from the strip at `x0`, `w` wide.
+    fn pick_shade(&mut self, which: ColourFor, x0: f32, w: f32, at: (f32, f32)) {
+        self.hsv[2] = ((at.0 - x0) / w.max(1.0)).clamp(0.0, 1.0);
+        self.set_colour(which, hsv_to_rgb(self.hsv));
+    }
+
+    /// The wheel follows a colour set some other way.
+    fn sync_wheel(&mut self) {
+        if let Some(w) = self.picker {
+            self.hsv = rgb_to_hsv(self.colour_of(w));
+        }
+    }
+
+    fn load_families(&mut self) {
+        if self.families.is_empty() {
+            let f = self.fonts.get_or_insert_with(Fonts::load);
+            self.families = f.families();
+        }
+    }
+
+    /// The fonts the search matches (indices into the families).
+    pub fn font_matches(&self) -> Vec<usize> {
+        let q = self
+            .font_search
+            .as_ref()
+            .map(|f| f.query.to_lowercase())
+            .unwrap_or_default();
+        self.families
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.to_lowercase().contains(q.trim()))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn toggle_fonts(&mut self) {
+        if self.font_search.take().is_some() {
+            return;
+        }
+        self.picker = None;
+        self.load_families();
+        let at = self
+            .families
+            .iter()
+            .position(|f| f == &self.text.family)
+            .unwrap_or(0);
+        self.font_search = Some(FontSearch {
+            query: String::new(),
+            first: at.saturating_sub(FONT_ROWS / 2),
+        });
+    }
+
+    fn pick_font(&mut self, i: usize) {
+        if let Some(f) = self.families.get(i) {
+            self.text.family = f.clone();
+            self.font_search = None;
+            self.after_setting(Control::Font);
+        }
+    }
+
+    fn scroll_fonts(&mut self, d: i64) {
+        let n = self.font_matches().len();
+        if let Some(fs) = &mut self.font_search {
+            let last = n.saturating_sub(FONT_ROWS) as i64;
+            fs.first = (fs.first as i64 + d).clamp(0, last) as usize;
+        }
+    }
+
     // ---- Settings in pills --------------------------------------------
 
     /// What a number control currently says.
@@ -1242,7 +1519,7 @@ impl Editor {
     }
 
     fn paint_opts(&self) -> &BrushOpts {
-        if self.tool == Tool::Eraser {
+        if self.tool == Some(Tool::Eraser) {
             &self.eraser
         } else {
             &self.brush
@@ -1250,7 +1527,7 @@ impl Editor {
     }
 
     fn paint_opts_mut(&mut self) -> &mut BrushOpts {
-        if self.tool == Tool::Eraser {
+        if self.tool == Some(Tool::Eraser) {
             &mut self.eraser
         } else {
             &mut self.brush
@@ -1305,10 +1582,7 @@ impl Editor {
                 self.size_to = (w, h);
             }
             Control::Font => {
-                if self.families.is_empty() {
-                    let f = self.fonts.get_or_insert_with(Fonts::load);
-                    self.families = f.families();
-                }
+                self.load_families();
                 if self.families.is_empty() {
                     return;
                 }
@@ -1328,6 +1602,7 @@ impl Editor {
                 lch[2] += steps.to_radians() * 6.0;
                 let out = colour::from_oklch(lch, 255);
                 self.set_colour(which, [out[0], out[1], out[2]]);
+                self.sync_wheel();
             }
             _ => return,
         }
@@ -1378,13 +1653,17 @@ impl Editor {
             Control::CopySelection => return self.copy(),
             Control::SelectNone => self.set_selection(None, false),
             Control::Colour(w) => {
-                self.swatches = if self.swatches == Some(w) {
-                    None
+                if self.picker == Some(w) {
+                    self.picker = None;
                 } else {
-                    Some(w)
+                    self.font_search = None;
+                    self.picker = Some(w);
+                    self.sync_wheel();
                 }
             }
             Control::Apply => self.apply_recolour(),
+            Control::RemoveTint => self.remove_tint(),
+            Control::EditText => self.edit_current_text(),
             Control::Bold => {
                 self.text.bold = !self.text.bold;
                 self.after_setting(c);
@@ -1393,7 +1672,7 @@ impl Editor {
                 self.text.italic = !self.text.italic;
                 self.after_setting(c);
             }
-            Control::Font => self.nudge(c, 1.0),
+            Control::Font => self.toggle_fonts(),
             Control::WholePicture => {
                 self.whole = !self.whole;
                 self.reset_size_to();
@@ -1539,6 +1818,11 @@ impl Editor {
     }
 
     fn typed(&mut self, s: &str) {
+        if let Some(fs) = &mut self.font_search {
+            fs.query.extend(s.chars().filter(|c| !c.is_control()));
+            fs.first = 0;
+            return;
+        }
         if let Some((_, name)) = &mut self.renaming {
             name.extend(s.chars().filter(|c| !c.is_control()));
             return;
@@ -1579,6 +1863,24 @@ impl Editor {
             }
             return vec![];
         }
+        if self.font_search.is_some() && !mods.ctrl {
+            match key {
+                Key::Escape => self.font_search = None,
+                Key::Enter => {
+                    if let Some(&i) = self.font_matches().first() {
+                        self.pick_font(i);
+                    }
+                }
+                Key::Backspace => {
+                    if let Some(fs) = &mut self.font_search {
+                        fs.query.pop();
+                        fs.first = 0;
+                    }
+                }
+                _ => {}
+            }
+            return vec![];
+        }
         if self.typing.is_some() && !mods.ctrl {
             match key {
                 Key::Escape => self.stop_typing(),
@@ -1601,10 +1903,17 @@ impl Editor {
             return vec![];
         }
         if key == Key::Escape {
-            self.menu = None;
-            self.swatches = None;
-            self.crop_rect = None;
-            self.set_selection(None, false);
+            // First closes what's open; then lets go of the tool.
+            if self.menu.is_some() || self.picker.is_some() {
+                self.menu = None;
+                self.picker = None;
+                return vec![];
+            }
+            if !self.busy() {
+                self.crop_rect = None;
+                self.set_selection(None, false);
+                self.set_tool(None);
+            }
             return vec![];
         }
         let Some(cmd) = shortcut(&key, mods) else {
@@ -1624,7 +1933,7 @@ impl Editor {
 
     fn command(&mut self, cmd: Command) -> Vec<Effect> {
         match cmd {
-            Command::Tool(t) => self.set_tool(t),
+            Command::Tool(t) => self.set_tool(Some(t)),
             Command::Copy => return self.copy(),
             Command::Cut => {
                 let fx = self.copy();
@@ -1632,7 +1941,16 @@ impl Editor {
                 return fx;
             }
             Command::Paste => return vec![Effect::Paste { as_new: false }],
-            Command::DeleteSelection => self.delete_selection(),
+            Command::DeleteSelection => {
+                // Nothing selected: the key takes the whole layer.
+                if let Some(doc) = &self.doc
+                    && doc.selection.is_none()
+                {
+                    let i = doc.current;
+                    return self.layer_action(i, LayerAction::Delete);
+                }
+                self.delete_selection();
+            }
             Command::CutToLayer => self.selection_to_layer(true),
             Command::MergeDown => {
                 if let Some(i) = self.doc.as_ref().map(|d| d.current) {
@@ -1676,6 +1994,11 @@ impl Editor {
             let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
             let step = if mods.shift { 10.0 } else { 1.0 };
             self.nudge(c, notch.signum() * step);
+            return;
+        }
+        if matches!(on, Some(Target::FontPick(_) | Target::FontSearch)) {
+            let notch = if pixels { delta.1 / 20.0 } else { delta.1 };
+            self.scroll_fonts(if notch > 0.0 { -1 } else { 1 });
             return;
         }
         if matches!(
@@ -1722,7 +2045,9 @@ impl Editor {
         if let Some(t) = on {
             return self.press_target(t, at, button);
         }
-        if self.menu.take().is_some() || self.swatches.take().is_some() {
+        let popup = self.picker.is_some() || self.font_search.is_some();
+        if self.menu.take().is_some() || popup {
+            self.close_popups();
             return vec![];
         }
         if button != Button::Primary || self.doc.is_none() {
@@ -1730,18 +2055,24 @@ impl Editor {
         }
         let p = self.pic(at);
         if mods.alt
-            && matches!(self.tool, Tool::Brush | Tool::Text | Tool::Recolour)
+            && matches!(self.tool, Some(Tool::Brush | Tool::Text | Tool::Recolour))
             && let Some(c) = self.colour_at(p)
         {
             let which = match self.tool {
-                Tool::Brush => ColourFor::Brush,
-                Tool::Text => ColourFor::Text,
+                Some(Tool::Brush) => ColourFor::Brush,
+                Some(Tool::Text) => ColourFor::Text,
                 _ => ColourFor::Tint,
             };
             self.set_colour(which, c);
+            self.sync_wheel();
             return vec![];
         }
-        match self.tool {
+        let Some(tool) = self.tool else {
+            // No tool: the picture only pans.
+            self.gesture = Gesture::Pan { last: at };
+            return vec![];
+        };
+        match tool {
             Tool::Wand => {
                 self.finish_pending();
                 self.wand_at(p, mods.shift);
@@ -1755,7 +2086,7 @@ impl Editor {
             }
             Tool::Brush | Tool::Eraser => {
                 self.finish_pending();
-                let mode = if self.tool == Tool::Brush {
+                let mode = if tool == Tool::Brush {
                     PaintMode::Brush
                 } else {
                     PaintMode::Eraser
@@ -1810,7 +2141,13 @@ impl Editor {
             Tool::Text => self.start_text_at(p),
             Tool::Recolour => self.preview_recolour(),
             Tool::Transform => {
-                self.gesture = Gesture::Crop { from: p, to: p };
+                self.gesture = if self.whole {
+                    Gesture::Crop { from: p, to: p }
+                } else if let Some(g) = self.grab(at) {
+                    g
+                } else {
+                    Gesture::Pan { last: at }
+                };
             }
         }
         vec![]
@@ -1818,14 +2155,22 @@ impl Editor {
 
     fn press_target(&mut self, t: Target, at: (f32, f32), button: Button) -> Vec<Effect> {
         match t {
-            Target::Tool(tool) => self.set_tool(tool),
+            Target::Tool(tool) => {
+                // The chosen tool's bead again: its pill closes (or reopens).
+                if self.tool == Some(tool) && self.menu.is_none() {
+                    self.tool_open = !self.tool_open;
+                    self.close_popups();
+                } else {
+                    self.set_tool(Some(tool));
+                }
+            }
             Target::PictureBead => {
                 self.menu = if self.menu == Some(t) { None } else { Some(t) };
             }
             Target::Picture(a) | Target::Start(a) => return self.picture_action(a),
             Target::Layer(i) => {
                 if button == Button::Secondary {
-                    self.menu = Some(Target::Layer(i));
+                    self.menu = if self.menu == Some(t) { None } else { Some(t) };
                 } else {
                     self.finish_pending();
                     if let Some(doc) = &mut self.doc {
@@ -1853,10 +2198,18 @@ impl Editor {
                     return self.click_control(c);
                 }
             }
-            Target::Swatch(which, n) => {
-                let c = SWATCHES[n.min(SWATCHES.len() - 1)];
-                self.set_colour(which, c);
+            Target::Wheel(which, x, y) => {
+                let centre = (x as f32, y as f32);
+                self.pick_wheel(which, centre, at);
+                self.gesture = Gesture::Wheel { which, centre };
             }
+            Target::Shade(which, x0, w) => {
+                let (x0, w) = (x0 as f32, w as f32);
+                self.pick_shade(which, x0, w, at);
+                self.gesture = Gesture::Shade { which, x0, w };
+            }
+            Target::FontPick(i) => self.pick_font(i),
+            Target::FontSearch => {}
             Target::Recent(n) => {
                 if let Some(r) = self.recent.get(n).cloned()
                     && let Err(e) = self.open_kept(r.id)
@@ -1931,6 +2284,20 @@ impl Editor {
                 self.changed();
             }
             Gesture::Crop { to, .. } => *to = p,
+            Gesture::Wheel { which, centre } => {
+                let (which, centre) = (*which, *centre);
+                self.pick_wheel(which, centre, at);
+            }
+            Gesture::Shade { which, x0, w } => {
+                let (which, x0, w) = (*which, *x0, *w);
+                self.pick_shade(which, x0, w, at);
+            }
+            Gesture::Resize {
+                handle,
+                start,
+                rect,
+                ..
+            } => *rect = resized(*start, *handle, p),
             Gesture::LayerDrag { y, .. } => *y = at.1,
             Gesture::Number {
                 control,
@@ -2003,6 +2370,16 @@ impl Editor {
                     h: (y1 - y0) as u32,
                 });
             }
+            Gesture::Resize {
+                layer,
+                handle,
+                start,
+                rect,
+            } => {
+                if rect != start {
+                    self.resize_layer_to(layer, handle, rect);
+                }
+            }
             // "Turn by" turns when clicked, not dragged.
             Gesture::Number {
                 control: Control::Angle,
@@ -2062,6 +2439,14 @@ impl Editor {
         !matches!(self.gesture, Gesture::None)
     }
 
+    /// A drag on the picture is under way (pills step aside).
+    pub fn hides_pills(&self) -> bool {
+        !matches!(
+            self.gesture,
+            Gesture::None | Gesture::Number { .. } | Gesture::Wheel { .. } | Gesture::Shade { .. }
+        )
+    }
+
     pub fn lasso_points(&self) -> Option<&[(f32, f32)]> {
         match &self.gesture {
             Gesture::Lasso { points, .. } => Some(points),
@@ -2085,7 +2470,8 @@ impl Editor {
     }
 
     /// Run a test script (debug builds): `wand:x,y`, `delete`,
-    /// `tint:rrggbb,strength`, `cut`, separated by `;`.
+    /// `tint:rrggbb,strength`, `cut`, `tool:name`, `wheel` (brush colour
+    /// wheel open), `fonts` (font list open), separated by `;`.
     pub fn run_demo(&mut self, script: &str) -> Result<(), String> {
         for step in script.split(';').map(str::trim).filter(|s| !s.is_empty()) {
             let (name, arg) = step.split_once(':').unwrap_or((step, ""));
@@ -2117,13 +2503,43 @@ impl Editor {
                         .into_iter()
                         .find(|t| t.name().to_lowercase().starts_with(arg))
                         .ok_or("tool:name")?;
-                    self.set_tool(t);
+                    self.set_tool(Some(t));
+                }
+                "wheel" => {
+                    self.set_tool(Some(Tool::Brush));
+                    self.click_control(Control::Colour(ColourFor::Brush));
+                }
+                "fonts" => {
+                    self.set_tool(Some(Tool::Text));
+                    self.toggle_fonts();
                 }
                 other => return Err(format!("unknown demo step {other}")),
             }
         }
         Ok(())
     }
+}
+
+/// Layer place `s` (x, y, w, h) with `handle` dragged to picture point
+/// `p`: the opposite side stays put; a corner keeps the shape.
+pub fn resized(s: [f32; 4], handle: (i8, i8), p: (f32, f32)) -> [f32; 4] {
+    let [x, y, w, h] = s;
+    let ax = if handle.0 < 0 { x + w } else { x };
+    let ay = if handle.1 < 0 { y + h } else { y };
+    let rw = ((p.0 - ax) * handle.0 as f32).max(1.0);
+    let rh = ((p.1 - ay) * handle.1 as f32).max(1.0);
+    let (nw, nh) = match handle {
+        (0, _) => (w, rh),
+        (_, 0) => (rw, h),
+        _ => {
+            let k = (rw / w).max(rh / h);
+            (w * k, h * k)
+        }
+    };
+    let (nw, nh) = (nw.round().max(1.0), nh.round().max(1.0));
+    let nx = if handle.0 < 0 { ax - nw } else { x };
+    let ny = if handle.1 < 0 { ay - nh } else { y };
+    [nx, ny, nw, nh]
 }
 
 #[cfg(test)]

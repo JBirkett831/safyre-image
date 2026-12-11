@@ -189,10 +189,10 @@ fn bad_demo_is_an_error() {
 fn typing_shortcut_letters_while_writing_text_types() {
     let (mut e, _d) = ed();
     e.open_image(picture(50, 50), None);
-    e.set_tool(Tool::Text);
+    e.set_tool(Some(Tool::Text));
     e.start_text_at((10.0, 10.0));
     e.on(Input::Text("bw".into()), None);
-    assert_eq!(e.tool, Tool::Text);
+    assert_eq!(e.tool, Some(Tool::Text));
     match &e.doc.as_ref().unwrap().layers[e.doc.as_ref().unwrap().current].kind {
         crate::doc::LayerKind::Text(t) => assert_eq!(t.text, "bw"),
         k => panic!("{k:?}"),
@@ -212,7 +212,7 @@ fn undo_mid_stroke_does_not_panic() {
     let (mut e, _d) = ed();
     e.open_image(picture(40, 40), None);
     e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
-    e.set_tool(Tool::Brush);
+    e.set_tool(Some(Tool::Brush));
     e.on(down((10.0, 10.0)), None);
     e.on(key('z', true, false), None);
     e.on(key('z', true, false), None);
@@ -231,7 +231,7 @@ fn merge_mid_move_does_not_panic() {
     let (mut e, _d) = ed();
     e.open_image(picture(40, 40), None);
     e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
-    e.set_tool(Tool::Move);
+    e.set_tool(Some(Tool::Move));
     e.on(down((10.0, 10.0)), None);
     e.on(key('e', true, false), None);
     e.on(Input::Move { at: (20.0, 20.0) }, None);
@@ -257,7 +257,7 @@ fn paste_as_new_with_picture_open_opens_a_new_drop() {
 fn new_picture_mid_stroke_ends_the_stroke() {
     let (mut e, _d) = ed();
     e.open_image(picture(40, 40), None);
-    e.set_tool(Tool::Brush);
+    e.set_tool(Some(Tool::Brush));
     e.on(down((10.0, 10.0)), None);
     e.open_image(picture(5, 5), None);
     e.on(Input::Move { at: (30.0, 30.0) }, None);
@@ -290,7 +290,7 @@ fn note(e: &Editor) -> String {
 fn free_turn_refused_when_too_big() {
     let (mut e, _d) = ed();
     e.open_image(picture(16000, 10), None);
-    e.set_tool(Tool::Transform);
+    e.set_tool(Some(Tool::Transform));
     e.angle = 45.0;
     press(&mut e, Control::Angle);
     let l = &e.doc.as_ref().unwrap().layers[0];
@@ -308,7 +308,7 @@ fn free_turn_trims_clear_edges() {
         }
     }
     e.open_image(img, None);
-    e.set_tool(Tool::Transform);
+    e.set_tool(Some(Tool::Transform));
     e.angle = 15.0;
     for _ in 0..6 {
         press(&mut e, Control::Angle);
@@ -326,7 +326,7 @@ fn free_turn_trims_clear_edges() {
 fn canvas_size_refused_when_too_big() {
     let (mut e, _d) = ed();
     e.open_image(picture(10, 10), None);
-    e.set_tool(Tool::Transform);
+    e.set_tool(Some(Tool::Transform));
     e.whole = true;
     e.size_to = (16384, 16384);
     press(&mut e, Control::CanvasSize);
@@ -352,7 +352,7 @@ fn merge_of_far_apart_layers_refused() {
 fn text_too_tall_is_refused() {
     let (mut e, _d) = ed();
     e.open_image(picture(50, 50), None);
-    e.set_tool(Tool::Text);
+    e.set_tool(Some(Tool::Text));
     e.text.size = 800.0;
     e.start_text_at((1.0, 1.0));
     // Ink on every line (blank lines have no ink to measure).
@@ -410,4 +410,268 @@ fn recolour_preview_fast_on_big_layer() {
     let t = std::time::Instant::now();
     e.run_demo("tint:8a2be2,0.7").unwrap();
     assert!(t.elapsed().as_secs_f32() < 1.0, "took {:?}", t.elapsed());
+}
+
+fn up(e: &mut Editor, at: (f32, f32)) {
+    e.on(
+        Input::Up {
+            at,
+            button: Button::Primary,
+        },
+        None,
+    );
+}
+
+fn esc() -> Input {
+    Input::Key {
+        key: Key::Escape,
+        mods: Mods::default(),
+        down: true,
+    }
+}
+
+fn plain(k: Key) -> Input {
+    Input::Key {
+        key: k,
+        mods: Mods::default(),
+        down: true,
+    }
+}
+
+#[test]
+fn clicking_the_chosen_tool_again_closes_its_pill() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    e.set_tool(Some(Tool::Brush));
+    assert!(e.tool_open);
+    e.on(down((0.0, 0.0)), Some(Target::Tool(Tool::Brush)));
+    assert!(!e.tool_open, "second click closes");
+    assert_eq!(e.tool, Some(Tool::Brush), "the tool stays chosen");
+    e.on(down((0.0, 0.0)), Some(Target::Tool(Tool::Brush)));
+    assert!(e.tool_open, "third click opens again");
+    e.on(down((0.0, 0.0)), Some(Target::Tool(Tool::Wand)));
+    assert!(e.tool_open && e.tool == Some(Tool::Wand));
+}
+
+#[test]
+fn clicking_a_layer_again_closes_its_menu() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    let right = Input::Down {
+        at: (0.0, 0.0),
+        button: Button::Secondary,
+        mods: Mods::default(),
+    };
+    e.on(right.clone(), Some(Target::Layer(0)));
+    assert_eq!(e.menu, Some(Target::Layer(0)));
+    e.on(right, Some(Target::Layer(0)));
+    assert_eq!(e.menu, None);
+}
+
+#[test]
+fn escape_puts_the_tool_down() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(20, 20), None);
+    e.set_tool(Some(Tool::Brush));
+    press(&mut e, Control::Colour(ColourFor::Brush));
+    assert!(e.picker.is_some());
+    e.on(esc(), None);
+    assert!(e.picker.is_none(), "first closes the wheel");
+    assert_eq!(e.tool, Some(Tool::Brush));
+    e.on(esc(), None);
+    assert_eq!(e.tool, None, "then the tool goes");
+    // With no tool, pressing the picture paints nothing.
+    let before = e.doc.as_ref().unwrap().layers[0].image.clone();
+    e.on(down((10.0, 10.0)), None);
+    e.on(Input::Move { at: (12.0, 12.0) }, None);
+    up(&mut e, (12.0, 12.0));
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image, before);
+}
+
+#[test]
+fn backspace_with_nothing_selected_deletes_the_layer() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(20, 20), None);
+    e.on(down((0.0, 0.0)), Some(Target::LayerPlus));
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 2);
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 1);
+    // With a selection it only clears the selection's pixels.
+    e.set_tool(Some(Tool::Wand));
+    e.wand_at((5.0, 5.0), false);
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 1);
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image.get(5, 5)[3], 0);
+    e.undo();
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image.get(5, 5)[3], 255);
+}
+
+#[test]
+fn colour_wheel_sets_hue_saturation_and_brightness() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    e.set_tool(Some(Tool::Brush));
+    press(&mut e, Control::Colour(ColourFor::Brush));
+    assert_eq!(e.picker, Some(ColourFor::Brush));
+    // Right edge of the wheel: pure red, even from the black brush.
+    let c = (200, 200);
+    e.on(
+        down((200.0 + WHEEL_R, 200.0)),
+        Some(Target::Wheel(ColourFor::Brush, c.0, c.1)),
+    );
+    up(&mut e, (0.0, 0.0));
+    assert_eq!(e.colour_of(ColourFor::Brush), [255, 0, 0]);
+    // Halfway along the strip: half as bright.
+    e.on(
+        down((150.0, 300.0)),
+        Some(Target::Shade(ColourFor::Brush, 100, 100)),
+    );
+    up(&mut e, (0.0, 0.0));
+    let r = e.colour_of(ColourFor::Brush);
+    assert!(
+        (r[0] as i32 - 128).abs() <= 1 && r[1] == 0 && r[2] == 0,
+        "{r:?}"
+    );
+    // The tint colour too.
+    e.set_tool(Some(Tool::Recolour));
+    press(&mut e, Control::Colour(ColourFor::Tint));
+    e.on(
+        down((200.0, 200.0 - WHEEL_R)),
+        Some(Target::Wheel(ColourFor::Tint, c.0, c.1)),
+    );
+    let t = e.colour_of(ColourFor::Tint);
+    assert!(
+        t[1] > 200 && t[0] < 140 && t[2] < 140,
+        "a quarter turn is green: {t:?}"
+    );
+}
+
+#[test]
+fn a_tint_can_be_removed() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(10, 10), None);
+    let white = e.doc.as_ref().unwrap().layers[0].image.clone();
+    e.set_tool(Some(Tool::Recolour));
+    e.strength = 1.0;
+    e.tint = [220, 38, 38];
+    e.bright = -0.3;
+    // Trying it, then taking it off.
+    e.on(down((5.0, 5.0)), None);
+    assert!(e.can_remove_tint());
+    assert_ne!(e.doc.as_ref().unwrap().layers[0].image, white);
+    press(&mut e, Control::RemoveTint);
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image, white);
+    assert!(!e.can_remove_tint());
+    // Applying it, then taking it off.
+    e.bright = -0.3;
+    e.on(down((5.0, 5.0)), None);
+    press(&mut e, Control::Apply);
+    assert!(e.can_remove_tint());
+    press(&mut e, Control::RemoveTint);
+    assert_eq!(e.doc.as_ref().unwrap().layers[0].image, white);
+}
+
+#[test]
+fn font_list_searches() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(4, 4), None);
+    e.set_tool(Some(Tool::Text));
+    e.families = vec![
+        "Inter".into(),
+        "Noto Sans".into(),
+        "Noto Serif".into(),
+        "Mono".into(),
+    ];
+    press(&mut e, Control::Font);
+    assert!(e.font_search.is_some());
+    assert_eq!(e.font_matches().len(), 4);
+    e.on(Input::Text("serif".into()), None);
+    assert_eq!(e.font_matches(), vec![2]);
+    // Letters go to the search, not to tool shortcuts.
+    e.on(key('b', false, false), None);
+    assert_eq!(e.tool, Some(Tool::Text));
+    e.on(plain(Key::Backspace), None);
+    assert_eq!(e.font_search.as_ref().unwrap().query, "seri");
+    e.on(plain(Key::Enter), None);
+    assert_eq!(e.text.family, "Noto Serif");
+    assert!(e.font_search.is_none());
+    // Click the font row again: the list closes.
+    press(&mut e, Control::Font);
+    press(&mut e, Control::Font);
+    assert!(e.font_search.is_none());
+    press(&mut e, Control::Font);
+    e.on(down((0.0, 0.0)), Some(Target::FontPick(3)));
+    assert_eq!(e.text.family, "Mono");
+}
+
+#[test]
+fn change_text_rewrites_a_text_layer() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(50, 50), None);
+    e.set_tool(Some(Tool::Text));
+    e.start_text_at((5.0, 5.0));
+    e.on(Input::Text("Hi".into()), None);
+    e.on(esc(), None);
+    assert_eq!(e.current_text(), Some("Hi"));
+    assert_eq!(e.typing_layer(), None);
+    press(&mut e, Control::EditText);
+    assert!(e.typing_layer().is_some());
+    e.on(plain(Key::Backspace), None);
+    e.on(plain(Key::Backspace), None);
+    e.on(Input::Text("Bye".into()), None);
+    e.on(esc(), None);
+    assert_eq!(e.current_text(), Some("Bye"));
+    e.undo();
+    assert_eq!(e.current_text(), Some("Hi"));
+}
+
+#[test]
+fn resized_corner_keeps_shape_edge_stretches() {
+    let s = [10.0, 20.0, 100.0, 50.0];
+    // Bottom-right corner pulled out to double width.
+    assert_eq!(
+        resized(s, (1, 1), (210.0, 30.0)),
+        [10.0, 20.0, 200.0, 100.0]
+    );
+    // Top-left corner pulled in: the bottom-right corner stays.
+    assert_eq!(resized(s, (-1, -1), (60.0, 0.0)), [-30.0, 0.0, 140.0, 70.0]);
+    // Right edge: only wider.
+    assert_eq!(
+        resized(s, (1, 0), (160.0, 999.0)),
+        [10.0, 20.0, 150.0, 50.0]
+    );
+    // Top edge: only taller, upward.
+    assert_eq!(resized(s, (0, -1), (999.0, 0.0)), [10.0, 0.0, 100.0, 70.0]);
+    // Past the other side: one pixel, never flipped.
+    assert_eq!(resized(s, (1, 0), (-50.0, 0.0))[2], 1.0);
+}
+
+#[test]
+fn dragging_a_layer_corner_resizes_it() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(100, 50), None);
+    e.set_tool(Some(Tool::Transform));
+    e.view = Some(crate::view::View {
+        zoom: 1.0,
+        pan: (0.0, 0.0),
+    });
+    assert_eq!(e.layer_outline(), Some([0.0, 0.0, 100.0, 50.0]));
+    e.on(down((99.0, 49.0)), None);
+    e.on(Input::Move { at: (200.0, 60.0) }, None);
+    assert_eq!(e.stretched().map(|s| s.1), Some([0.0, 0.0, 200.0, 100.0]));
+    up(&mut e, (200.0, 60.0));
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert_eq!((l.image.w, l.image.h, l.x, l.y), (200, 100, 0, 0));
+    // Left edge: narrower from the left, same height.
+    e.on(down((1.0, 50.0)), None);
+    e.on(Input::Move { at: (50.0, 70.0) }, None);
+    up(&mut e, (50.0, 70.0));
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert_eq!((l.image.w, l.image.h, l.x, l.y), (150, 100, 50, 0));
+    e.undo();
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert_eq!((l.image.w, l.x), (200, 0));
+    // The middle of the layer is not a grip.
+    e.on(down((100.0, 50.0)), None);
+    assert!(e.stretched().is_none());
 }

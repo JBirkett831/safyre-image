@@ -233,10 +233,123 @@ impl Recolour {
     }
 }
 
+/// Hue (0..1 round the wheel), saturation and value (0..1) to RGB.
+pub fn hsv_to_rgb([h, s, v]: [f32; 3]) -> [u8; 3] {
+    let h = h.rem_euclid(1.0) * 6.0;
+    let (s, v) = (s.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
+    let f = h - h.floor();
+    let (p, q, t) = (v * (1.0 - s), v * (1.0 - s * f), v * (1.0 - s * (1.0 - f)));
+    let (r, g, b) = match h as u32 % 6 {
+        0 => (v, t, p),
+        1 => (q, v, p),
+        2 => (p, v, t),
+        3 => (p, q, v),
+        4 => (t, p, v),
+        _ => (v, p, q),
+    };
+    let u = |c: f32| (c * 255.0).round() as u8;
+    [u(r), u(g), u(b)]
+}
+
+/// RGB to hue (0..1), saturation and value (0..1).
+pub fn rgb_to_hsv(c: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = c.map(|c| c as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let d = max - min;
+    let h = if d == 0.0 {
+        0.0
+    } else if max == r {
+        ((g - b) / d).rem_euclid(6.0) / 6.0
+    } else if max == g {
+        ((b - r) / d + 2.0) / 6.0
+    } else {
+        ((r - g) / d + 4.0) / 6.0
+    };
+    let s = if max == 0.0 { 0.0 } else { d / max };
+    [h, s, max]
+}
+
+/// Where on a colour wheel of radius 1 a hue and saturation sit, from its
+/// centre (red to the right, turning anticlockwise on screen).
+pub fn wheel_spot(h: f32, s: f32) -> (f32, f32) {
+    let a = h * TAU;
+    (s * a.cos(), -s * a.sin())
+}
+
+/// The hue and saturation at `d` from a wheel's centre (radius 1).
+pub fn wheel_at(d: (f32, f32)) -> (f32, f32) {
+    let h = (-d.1).atan2(d.0) / TAU;
+    (h.rem_euclid(1.0), (d.0 * d.0 + d.1 * d.1).sqrt().min(1.0))
+}
+
+/// A `side`×`side` colour wheel at value `v`; clear outside the circle.
+pub fn wheel(side: u32, v: f32) -> Image {
+    let mut img = Image::new(side, side);
+    let r = side as f32 / 2.0;
+    for y in 0..side {
+        for x in 0..side {
+            let d = ((x as f32 + 0.5 - r) / r, (y as f32 + 0.5 - r) / r);
+            let len = (d.0 * d.0 + d.1 * d.1).sqrt();
+            if len > 1.0 + 1.0 / r {
+                continue;
+            }
+            let (h, s) = wheel_at(d);
+            let c = hsv_to_rgb([h, s, v]);
+            let a = ((1.0 + 1.0 / r - len) * r).clamp(0.0, 1.0);
+            img.set(x, y, [c[0], c[1], c[2], (a * 255.0) as u8]);
+        }
+    }
+    img
+}
+
+/// A `w`×1 strip from black to the hue and saturation at full value.
+pub fn shade_strip(w: u32, h: f32, s: f32) -> Image {
+    let mut img = Image::new(w, 1);
+    for x in 0..w {
+        let c = hsv_to_rgb([h, s, x as f32 / (w - 1).max(1) as f32]);
+        img.set(x, 0, [c[0], c[1], c[2], 255]);
+    }
+    img
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doc::{image::Image, mask::Mask};
+
+    #[test]
+    fn hsv_round_trip() {
+        for c in [
+            [220, 38, 38],
+            [40, 160, 150],
+            [17, 17, 17],
+            [255, 255, 255],
+            [138, 43, 226],
+        ] {
+            let back = hsv_to_rgb(rgb_to_hsv(c));
+            for k in 0..3 {
+                assert!(
+                    (back[k] as i32 - c[k] as i32).abs() <= 1,
+                    "{c:?} → {back:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn wheel_spot_and_back() {
+        for (h, s) in [(0.0, 1.0), (0.25, 0.5), (0.6, 0.9), (0.95, 0.3)] {
+            let (h2, s2) = wheel_at(wheel_spot(h, s));
+            assert!((h2 - h).abs() < 1e-4 && (s2 - s).abs() < 1e-4, "{h},{s}");
+        }
+        // Red to the right, full colour at the rim, white in the middle.
+        let w = wheel(101, 1.0);
+        let rim = w.get(99, 50);
+        assert!(rim[0] > 240 && rim[1] < 20 && rim[2] < 20, "{rim:?}");
+        let mid = w.get(50, 50);
+        assert!(mid[0] > 240 && mid[1] > 240 && mid[2] > 240, "{mid:?}");
+        assert_eq!(w.get(0, 0)[3], 0, "clear outside");
+    }
 
     fn one(c: [u8; 4]) -> Image {
         let mut i = Image::new(1, 1);

@@ -1,7 +1,10 @@
 //! The beads, pills and labels for this frame, from the editor's state.
 
 use crate::{
-    editor::{ColourFor, Control, Editor, LayerAction, PicAction, SWATCHES, Target},
+    editor::{
+        ColourFor, Control, Editor, FONT_ROWS, LayerAction, PicAction, SHADE_W, Target, WHEEL_R,
+    },
+    tools::colour::wheel_spot,
     ui::{
         layout::{BEAD_R, TOOLS, Tool, layer_beads, picture_bead, pill_at, tool_beads},
         scene::{Area, Item, Scene, UI_SIZE},
@@ -184,9 +187,9 @@ fn toggle(label: &str, c: Control, on: bool) -> (String, Target, bool) {
 }
 
 /// The settings rows for the chosen tool (colour chips are added apart).
-fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
+fn tool_rows(ed: &Editor, tool: Tool) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
     let has_sel = ed.doc.as_ref().is_some_and(|d| d.selection.is_some());
-    match ed.tool {
+    match tool {
         Tool::Move => (
             vec![(
                 "Drag the layer · drag outside to pan".into(),
@@ -197,7 +200,7 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
         ),
         Tool::Wand | Tool::Lasso => {
             let mut v = vec![];
-            if ed.tool == Tool::Wand {
+            if tool == Tool::Wand {
                 v.push(num(ed, Control::WandTolerance, "Tolerance", ""));
                 v.push(toggle("Smooth edges", Control::WandSmooth, ed.wand.smooth));
                 v.push(button("Remove background", Control::RemoveBackground));
@@ -216,9 +219,9 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
                 num(ed, Control::Hardness, "Hardness", "%"),
                 num(ed, Control::Opacity, "Opacity", "%"),
             ];
-            let chip = (ed.tool == Tool::Brush).then(|| {
+            let chip = (tool == Tool::Brush).then(|| {
                 v.push((
-                    "Colour".into(),
+                    "Color".into(),
                     Target::Control(Control::Colour(ColourFor::Brush)),
                     false,
                 ));
@@ -226,8 +229,8 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
             });
             (v, chip)
         }
-        Tool::Recolour => (
-            vec![
+        Tool::Recolour => {
+            let mut v = vec![
                 (
                     "Tint".into(),
                     Target::Control(Control::Colour(ColourFor::Tint)),
@@ -245,27 +248,35 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
                     },
                     Control::Apply,
                 ),
-            ],
-            Some(ColourFor::Tint),
-        ),
-        Tool::Text => (
-            vec![
+            ];
+            if ed.can_remove_tint() {
+                v.push(button("Remove tint", Control::RemoveTint));
+            }
+            (v, Some(ColourFor::Tint))
+        }
+        Tool::Text => {
+            let mut v = vec![
                 (
                     format!("Font  {}", ed.text.family),
                     Target::Control(Control::Font),
-                    false,
+                    ed.font_search.is_some(),
                 ),
                 num(ed, Control::TextSize, "Size", " px"),
                 (
-                    "Colour".into(),
+                    "Color".into(),
                     Target::Control(Control::Colour(ColourFor::Text)),
                     false,
                 ),
                 toggle("Bold", Control::Bold, ed.text.bold),
                 toggle("Italic", Control::Italic, ed.text.italic),
-            ],
-            Some(ColourFor::Text),
-        ),
+            ];
+            match (ed.typing_layer().is_some(), ed.current_text()) {
+                (true, Some(t)) => v.push((format!("{}|", shown_text(t)), Target::Backing, true)),
+                (false, Some(_)) => v.push(button("Change text", Control::EditText)),
+                _ => v.push(("Click the picture to write".into(), Target::Backing, false)),
+            }
+            (v, Some(ColourFor::Text))
+        }
         Tool::Transform => {
             let w = ed.whole;
             let mut v = vec![
@@ -281,6 +292,7 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
             ];
             if !w {
                 v.push(num(ed, Control::Angle, "Turn by", "° — click to turn"));
+                v.push(("Drag edges to resize".into(), Target::Backing, false));
             }
             v.push(num(ed, Control::Width, "Width", " px"));
             v.push(num(ed, Control::Height, "Height", " px"));
@@ -299,6 +311,17 @@ fn tool_rows(ed: &Editor) -> (Vec<(String, Target, bool)>, Option<ColourFor>) {
             }
             (v, None)
         }
+    }
+}
+
+/// The end of text being written, on one line, short enough for a pill.
+fn shown_text(t: &str) -> String {
+    let one = t.replace('\n', " / ");
+    let n = one.chars().count();
+    if n > 26 {
+        format!("…{}", one.chars().skip(n - 25).collect::<String>())
+    } else {
+        one
     }
 }
 
@@ -411,7 +434,7 @@ fn editing(b: &mut B, win: (f32, f32)) {
     // Tools.
     let tools = tool_beads(win);
     for (t, p) in &tools {
-        b.bead(*p, icon_of(*t), *t == ed.tool, Target::Tool(*t));
+        b.bead(*p, icon_of(*t), Some(*t) == ed.tool, Target::Tool(*t));
     }
     // Layers.
     let slots = layer_beads(win, doc.layers.len(), ed.layer_first);
@@ -488,22 +511,29 @@ fn editing(b: &mut B, win: (f32, f32)) {
 
     // The chosen tool's pill.
     if ed.menu.is_none()
-        && !ed.busy()
-        && let Some((_, at)) = tools.iter().find(|(t, _)| *t == ed.tool)
+        && ed.tool_open
+        && !ed.hides_pills()
+        && let Some(tool) = ed.tool
+        && let Some((_, at)) = tools.iter().find(|(t, _)| *t == tool)
     {
-        let (rows, chip) = tool_rows(ed);
+        let (rows, chip) = tool_rows(ed, tool);
         if !rows.is_empty() {
-            let chip_row = rows
-                .iter()
-                .position(|(_, t, _)| matches!(t, Target::Control(Control::Colour(_))));
+            let row_of = |want: fn(&Target) -> bool| rows.iter().position(|(_, t, _)| want(t));
+            let chip_row = row_of(|t| matches!(t, Target::Control(Control::Colour(_))));
+            let font_row = row_of(|t| *t == Target::Control(Control::Font));
             let c = b.list(*at, 200.0, rows.clone());
+            let size_h = rows.len() as f32 * ROW + PAD;
+            let y_of = |k: usize| c.1 - size_h / 2.0 + PAD / 2.0 + ROW / 2.0 + k as f32 * ROW;
             if let (Some(k), Some(which)) = (chip_row, chip) {
-                let size_h = rows.len() as f32 * ROW + PAD;
-                let y = c.1 - size_h / 2.0 + PAD / 2.0 + ROW / 2.0 + k as f32 * ROW;
-                b.colour_chip((c.0 + 60.0, y), which);
-                if ed.swatches == Some(which) {
-                    swatches(b, (c.0 + 100.0, y), which);
+                b.colour_chip((c.0 + 60.0, y_of(k)), which);
+                if ed.picker == Some(which) {
+                    colour_wheel(b, (c.0 + 100.0, y_of(k)), which);
                 }
+            }
+            if let Some(k) = font_row
+                && ed.font_search.is_some()
+            {
+                font_list(b, (c.0 + 100.0, y_of(k)));
             }
         }
     }
@@ -559,24 +589,93 @@ fn editing(b: &mut B, win: (f32, f32)) {
     }
 }
 
-fn swatches(b: &mut B, at: (f32, f32), which: ColourFor) {
-    let size = (6.0 * 26.0 + PAD, 2.0 * 26.0 + PAD);
-    let c = pill_at((at.0 - 40.0, at.1), size, b.ed.win);
+/// The colour wheel and, under it, the dark-to-bright strip.
+fn colour_wheel(b: &mut B, at: (f32, f32), which: ColourFor) {
+    let size = (2.0 * WHEEL_R + 2.0 * PAD, 2.0 * WHEEL_R + 2.0 * PAD + 24.0);
+    let c = pill_at(at, size, b.ed.win);
     b.pill(c, size);
-    for (n, s) in SWATCHES.iter().enumerate() {
-        let (col, line) = ((n % 6) as f32, (n / 6) as f32);
-        let x = c.0 - size.0 / 2.0 + PAD / 2.0 + 13.0 + col * 26.0;
-        let y = c.1 - size.1 / 2.0 + PAD / 2.0 + 13.0 + line * 26.0;
+    let [h, s, v] = b.ed.hsv;
+    let colour = b.ed.colour_of(which);
+    // Whole pixels: the click target carries the centre as integers.
+    let (cx, cy) = (c.0.round(), (c.1 - size.1 / 2.0 + PAD + WHEEL_R).round());
+    b.s.items.push(Item::Image {
+        x: cx,
+        y: cy,
+        w: 2.0 * WHEEL_R,
+        h: 2.0 * WHEEL_R,
+        key: "wheel".into(),
+        round: true,
+        alpha: 1.0,
+    });
+    let spot = wheel_spot(h, s);
+    let marker = |b: &mut B, x: f32, y: f32| {
+        for (r, rgba) in [(7.0, [17, 17, 17, 255]), (5.5, [255, 255, 255, 255])] {
+            b.s.items.push(Item::Dot {
+                x,
+                y,
+                r,
+                rgba,
+                alpha: 1.0,
+            });
+        }
         b.s.items.push(Item::Dot {
             x,
             y,
-            r: 10.0,
-            rgba: [s[0], s[1], s[2], 255],
+            r: 4.0,
+            rgba: [colour[0], colour[1], colour[2], 255],
             alpha: 1.0,
         });
-        b.s.targets
-            .push((Area::Circle { x, y, r: 12.0 }, Target::Swatch(which, n)));
+    };
+    marker(b, cx + spot.0 * WHEEL_R, cy + spot.1 * WHEEL_R);
+    b.s.targets.push((
+        Area::Circle {
+            x: cx,
+            y: cy,
+            r: WHEEL_R + 4.0,
+        },
+        Target::Wheel(which, cx as i32, cy as i32),
+    ));
+    let (x0, sy) = ((c.0 - SHADE_W / 2.0).round(), cy + WHEEL_R + PAD + 6.0);
+    b.s.items.push(Item::Image {
+        x: x0 + SHADE_W / 2.0,
+        y: sy,
+        w: SHADE_W,
+        h: 10.0,
+        key: "shade".into(),
+        round: false,
+        alpha: 1.0,
+    });
+    marker(b, x0 + v * SHADE_W, sy);
+    b.s.targets.push((
+        Area::Rect {
+            x: x0 - 6.0,
+            y: sy - 10.0,
+            w: SHADE_W + 12.0,
+            h: 20.0,
+        },
+        Target::Shade(which, x0 as i32, SHADE_W as i32),
+    ));
+}
+
+/// The font list: a search line, then the fonts that match.
+fn font_list(b: &mut B, at: (f32, f32)) {
+    let ed = b.ed;
+    let Some(fs) = &ed.font_search else { return };
+    let search = if fs.query.is_empty() {
+        "Type to search fonts".to_string()
+    } else {
+        format!("Search: {}|", fs.query)
+    };
+    let mut rows = vec![(search, Target::FontSearch, !fs.query.is_empty())];
+    let found = ed.font_matches();
+    if found.is_empty() {
+        rows.push(("No fonts match".into(), Target::FontSearch, false));
     }
+    for &i in found.iter().skip(fs.first).take(FONT_ROWS) {
+        let name = &ed.families[i];
+        rows.push((name.clone(), Target::FontPick(i), *name == ed.text.family));
+    }
+    b.list(at, 200.0, rows);
 }
 
 /// Every tool bead has a hover name and an icon.
