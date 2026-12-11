@@ -7,6 +7,8 @@ use crate::doc::image::Image;
 /// The largest side and area a picture may have.
 pub const MAX_SIDE: u32 = 16384;
 pub const MAX_PIXELS: u64 = 100_000_000;
+/// The biggest picture file read (bigger files aren't opened at all).
+pub const MAX_FILE: u64 = 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum LoadError {
@@ -74,8 +76,31 @@ pub fn open(path: &Path) -> Result<Image, LoadError> {
 
 /// Read the picture at `path` within `lim`.
 pub fn open_with(path: &Path, lim: Limits) -> Result<Image, LoadError> {
-    let bytes = std::fs::read(path).map_err(broken)?;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(broken)?;
+    // Look at the start first: a big file that isn't a picture (a video
+    // copied by mistake) is never read in.
+    let mut head = [0u8; 16];
+    let n = f.read(&mut head).map_err(broken)?;
+    if !is_picture(&head[..n]) {
+        return Err(LoadError::NotAPicture);
+    }
+    let len = f.metadata().map_err(broken)?.len();
+    if len > MAX_FILE {
+        return Err(LoadError::TooBig);
+    }
+    let mut bytes = head[..n].to_vec();
+    f.read_to_end(&mut bytes).map_err(broken)?;
     decode_with(&bytes, lim)
+}
+
+/// Whether `head` (a file's first bytes) starts a picture this can read.
+fn is_picture(head: &[u8]) -> bool {
+    head.starts_with(b"\x89PNG\r\n\x1a\n")
+        || head.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP")
+        || head.starts_with(b"GIF87a")
+        || head.starts_with(b"GIF89a")
 }
 
 /// Read a picture from its file bytes.
@@ -280,5 +305,39 @@ mod tests {
         assert!(!fits(16385, 1));
         assert!(!fits(10_001, 10_000));
         assert!(!fits(0, 5));
+    }
+}
+
+#[cfg(test)]
+mod big_file_tests {
+    use super::*;
+
+    #[test]
+    fn huge_non_picture_is_refused_without_reading_it() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("video.mkv");
+        let f = std::fs::File::create(&p).unwrap();
+        f.set_len(600 * 1024 * 1024).unwrap();
+        let t = std::time::Instant::now();
+        assert!(matches!(open(&p), Err(LoadError::NotAPicture)));
+        assert!(
+            t.elapsed().as_millis() < 50,
+            "read it all: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn picture_file_over_the_cap_is_too_big() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("huge.png");
+        std::fs::write(&p, b"\x89PNG\r\n\x1a\n").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_len(MAX_FILE + 1)
+            .unwrap();
+        assert!(matches!(open(&p), Err(LoadError::TooBig)));
     }
 }
