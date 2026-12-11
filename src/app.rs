@@ -12,17 +12,26 @@ use winit::{
 };
 
 use crate::{
-    render::{Renderer, gpu::Gpu},
+    doc::Doc,
+    io::load,
+    render::{Renderer, canvas::Canvas, gpu::Gpu},
     ui::scene::Scene,
+    view::View,
 };
 
 /// Open Safyre Image, with `start` if given.
 pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     let el = EventLoop::new()?;
+    let doc = match &start {
+        Some(p) => Some(Doc::from_image(load::open(p)?, &layer_name(p))),
+        None => None,
+    };
     let mut app = App {
-        _start: start,
+        doc,
+        view: None,
         gpu: None,
         renderer: None,
+        canvas: None,
         error: None,
     };
     el.run_app(&mut app)?;
@@ -32,10 +41,19 @@ pub fn run(start: Option<PathBuf>) -> anyhow::Result<()> {
     }
 }
 
+/// A layer named after the file it came from.
+fn layer_name(p: &std::path::Path) -> String {
+    p.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Picture".into())
+}
+
 struct App {
-    _start: Option<PathBuf>,
+    doc: Option<Doc>,
+    view: Option<View>,
     gpu: Option<Gpu>,
     renderer: Option<Renderer>,
+    canvas: Option<Canvas>,
     error: Option<anyhow::Error>,
 }
 
@@ -52,6 +70,22 @@ impl App {
         let size = gpu.window.inner_size();
         let (w, h) = (size.width as f32 / scale, size.height as f32 / scale);
         renderer.set_scale(scale);
+        renderer.clear((size.width, size.height));
+        if let (Some(doc), Some(canvas)) = (&self.doc, &mut self.canvas) {
+            let view = *self
+                .view
+                .get_or_insert_with(|| View::fit((doc.w, doc.h), (w, h)));
+            canvas.sync(&renderer.gl, doc, &[]);
+            canvas.draw(
+                &renderer.gl,
+                doc,
+                &view,
+                (w, h),
+                (size.width, size.height),
+                scale,
+                0.0,
+            );
+        }
         let scene: Scene<()> = Scene::default();
         renderer.draw(&scene, w, h, (size.width, size.height));
         gpu.present();
@@ -67,12 +101,16 @@ impl ApplicationHandler for App {
             .with_title("Safyre Image")
             .with_name("safyre-image", "safyre-image")
             .with_inner_size(LogicalSize::new(960.0, 680.0));
-        let made = Gpu::create(el, attrs).and_then(|(gpu, gl)| Ok((gpu, Renderer::new(gl)?)));
+        let made = Gpu::create(el, attrs).and_then(|(gpu, gl)| {
+            let canvas = Canvas::new(&gl)?;
+            Ok((gpu, Renderer::new(gl)?, canvas))
+        });
         match made {
-            Ok((gpu, renderer)) => {
+            Ok((gpu, renderer, canvas)) => {
                 gpu.window.request_redraw();
                 self.gpu = Some(gpu);
                 self.renderer = Some(renderer);
+                self.canvas = Some(canvas);
             }
             Err(e) => {
                 self.error = Some(e);

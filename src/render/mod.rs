@@ -4,6 +4,7 @@
 //! GL calls are `unsafe` in glow; they are allowed in this module only.
 #![allow(unsafe_code)]
 
+pub mod canvas;
 pub mod gpu;
 pub mod text;
 
@@ -129,15 +130,23 @@ impl Renderer {
         }
     }
 
-    /// Clear to the page and draw `scene` on a `w`×`h` logical window of
+    /// Start a frame: the page colour everywhere.
+    pub fn clear(&self, phys: (u32, u32)) {
+        // SAFETY: context current.
+        unsafe {
+            self.gl.viewport(0, 0, phys.0 as i32, phys.1 as i32);
+            self.gl.clear_color(PAGE, PAGE, PAGE * 0.995, 1.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+    }
+
+    /// Draw `scene` (over whatever is there) on a `w`×`h` logical window of
     /// `phys` pixels.
     pub fn draw<T>(&mut self, scene: &Scene<T>, w: f32, h: f32, phys: (u32, u32)) {
         // SAFETY: context current; uniforms and the VAO belong to it.
         unsafe {
             let gl = &self.gl;
             gl.viewport(0, 0, phys.0 as i32, phys.1 as i32);
-            gl.clear_color(PAGE, PAGE, PAGE * 0.995, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
             gl.enable(glow::BLEND);
             gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
             gl.use_program(Some(self.program));
