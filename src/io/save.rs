@@ -22,7 +22,9 @@ pub fn png(img: &Image) -> Vec<u8> {
 pub fn jpeg(img: &Image, quality: u8) -> Vec<u8> {
     let rgb: Vec<u8> = img
         .px
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .flat_map(|c| {
             let o = over([255, 255, 255, 255], [c[0], c[1], c[2], c[3]]);
             [o[0], o[1], o[2]]

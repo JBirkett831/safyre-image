@@ -83,10 +83,14 @@ fn png(bytes: &[u8]) -> Result<Image, LoadError> {
     match frame.color_type {
         png::ColorType::Rgba => px.extend_from_slice(data),
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .for_each(|c| px.extend_from_slice(&[c[0], c[1], c[2], 255])),
         png::ColorType::GrayscaleAlpha => data
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .for_each(|c| px.extend_from_slice(&[c[0], c[0], c[0], c[1]])),
         png::ColorType::Grayscale => data
             .iter()
@@ -129,7 +133,9 @@ fn webp(bytes: &[u8]) -> Result<Image, LoadError> {
     let px = if d.has_alpha() {
         buf
     } else {
-        buf.chunks_exact(3)
+        buf.as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|c| [c[0], c[1], c[2], 255])
             .collect()
     };
