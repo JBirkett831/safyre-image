@@ -32,8 +32,29 @@ pub fn fits(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w as u64 * h as u64 <= MAX_PIXELS
 }
 
-fn check(w: u32, h: u32) -> Result<(), LoadError> {
-    if fits(w, h) {
+/// How big a picture being read may be.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub side: u32,
+    pub pixels: u64,
+}
+
+/// Pictures brought in from outside.
+pub const IMPORT: Limits = Limits {
+    side: MAX_SIDE,
+    pixels: MAX_PIXELS,
+};
+
+/// The app's own kept layers: never refused for being a little over the
+/// import limits, so whatever was kept can be reopened.
+pub const KEPT: Limits = Limits {
+    side: 2 * MAX_SIDE,
+    pixels: MAX_SIDE as u64 * MAX_SIDE as u64,
+};
+
+fn check(w: u32, h: u32, lim: Limits) -> Result<(), LoadError> {
+    let ok = w <= lim.side && h <= lim.side && w as u64 * h as u64 <= lim.pixels;
+    if w > 0 && h > 0 && ok {
         Ok(())
     } else if w == 0 || h == 0 {
         Err(LoadError::Broken("empty picture".into()))
@@ -48,31 +69,40 @@ fn broken(e: impl fmt::Display) -> LoadError {
 
 /// Read the picture at `path` (its kind told by its first bytes).
 pub fn open(path: &Path) -> Result<Image, LoadError> {
+    open_with(path, IMPORT)
+}
+
+/// Read the picture at `path` within `lim`.
+pub fn open_with(path: &Path, lim: Limits) -> Result<Image, LoadError> {
     let bytes = std::fs::read(path).map_err(broken)?;
-    decode(&bytes)
+    decode_with(&bytes, lim)
 }
 
 /// Read a picture from its file bytes.
 pub fn decode(bytes: &[u8]) -> Result<Image, LoadError> {
+    decode_with(bytes, IMPORT)
+}
+
+pub fn decode_with(bytes: &[u8], lim: Limits) -> Result<Image, LoadError> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        png(bytes)
+        png(bytes, lim)
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        jpeg(bytes)
+        jpeg(bytes, lim)
     } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        webp(bytes)
+        webp(bytes, lim)
     } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        gif(bytes)
+        gif(bytes, lim)
     } else {
         Err(LoadError::NotAPicture)
     }
 }
 
-fn png(bytes: &[u8]) -> Result<Image, LoadError> {
+fn png(bytes: &[u8], lim: Limits) -> Result<Image, LoadError> {
     let mut d = png::Decoder::new(Cursor::new(bytes));
     d.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     {
         let info = d.read_header_info().map_err(broken)?;
-        check(info.width, info.height)?;
+        check(info.width, info.height, lim)?;
     }
     let mut r = d.read_info().map_err(broken)?;
     let mut buf = vec![0; r.output_buffer_size()];
@@ -100,19 +130,19 @@ fn png(bytes: &[u8]) -> Result<Image, LoadError> {
     Ok(Image { w, h, px })
 }
 
-fn jpeg(bytes: &[u8]) -> Result<Image, LoadError> {
+fn jpeg(bytes: &[u8], lim: Limits) -> Result<Image, LoadError> {
     use zune_jpeg::zune_core::{colorspace::ColorSpace, options::DecoderOptions};
     let opts = DecoderOptions::default()
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
-        .set_max_width(MAX_SIDE as usize)
-        .set_max_height(MAX_SIDE as usize);
+        .set_max_width(lim.side as usize)
+        .set_max_height(lim.side as usize);
     let mut d = zune_jpeg::JpegDecoder::new_with_options(bytes, opts);
     d.decode_headers().map_err(|e| match e {
         zune_jpeg::errors::DecodeErrors::LargeDimensions(_) => LoadError::TooBig,
         e => broken(format!("{e:?}")),
     })?;
     let (w, h) = d.dimensions().ok_or_else(|| broken("no size"))?;
-    check(w as u32, h as u32)?;
+    check(w as u32, h as u32, lim)?;
     let px = d.decode().map_err(|e| broken(format!("{e:?}")))?;
     if px.len() != w * h * 4 {
         return Err(broken("short JPEG"));
@@ -124,10 +154,10 @@ fn jpeg(bytes: &[u8]) -> Result<Image, LoadError> {
     })
 }
 
-fn webp(bytes: &[u8]) -> Result<Image, LoadError> {
+fn webp(bytes: &[u8], lim: Limits) -> Result<Image, LoadError> {
     let mut d = image_webp::WebPDecoder::new(Cursor::new(bytes)).map_err(broken)?;
     let (w, h) = d.dimensions();
-    check(w, h)?;
+    check(w, h, lim)?;
     let mut buf = vec![0; d.output_buffer_size().ok_or_else(|| broken("size"))?];
     d.read_image(&mut buf).map_err(broken)?;
     let px = if d.has_alpha() {
@@ -142,12 +172,12 @@ fn webp(bytes: &[u8]) -> Result<Image, LoadError> {
     Ok(Image { w, h, px })
 }
 
-fn gif(bytes: &[u8]) -> Result<Image, LoadError> {
+fn gif(bytes: &[u8], lim: Limits) -> Result<Image, LoadError> {
     let mut o = gif::DecodeOptions::new();
     o.set_color_output(gif::ColorOutput::RGBA);
     let mut d = o.read_info(Cursor::new(bytes)).map_err(broken)?;
     let (w, h) = (d.width() as u32, d.height() as u32);
-    check(w, h)?;
+    check(w, h, lim)?;
     let mut img = Image::new(w, h);
     let f = d
         .read_next_frame()

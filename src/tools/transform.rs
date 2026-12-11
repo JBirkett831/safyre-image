@@ -110,6 +110,50 @@ pub fn resize(img: &Image, w: u32, h: u32) -> Image {
     unpremul(w, h, &out)
 }
 
+/// The size of a `w`×`h` picture turned by `deg`.
+pub fn rotated_size(w: u32, h: u32, deg: f32) -> (u32, u32) {
+    let quarters = deg / 90.0;
+    if (quarters - quarters.round()).abs() < 1e-4 {
+        return if (quarters.round() as i64).rem_euclid(2) == 0 {
+            (w, h)
+        } else {
+            (h, w)
+        };
+    }
+    let (sin, cos) = deg.to_radians().sin_cos();
+    let (w, h) = (w as f32, h as f32);
+    (
+        ((w * cos).abs() + (h * sin).abs() - 1e-3).ceil().max(1.0) as u32,
+        ((w * sin).abs() + (h * cos).abs() - 1e-3).ceil().max(1.0) as u32,
+    )
+}
+
+/// `img` cut down to the part that isn't fully clear, and where that part
+/// started (a fully clear picture stays 1×1).
+pub fn trim(img: &Image) -> (Image, i32, i32) {
+    let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0, 0);
+    for y in 0..img.h {
+        for x in 0..img.w {
+            if img.get(x, y)[3] > 0 {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if x0 == u32::MAX {
+        return (Image::new(1, 1), 0, 0);
+    }
+    let r = Rect {
+        x: x0 as i32,
+        y: y0 as i32,
+        w: x1 - x0 + 1,
+        h: y1 - y0 + 1,
+    };
+    (img.crop(r), r.x, r.y)
+}
+
 /// Turned clockwise by `deg`. Quarter turns move pixels exactly; other
 /// angles grow the picture to hold it, with clear corners.
 pub fn rotate(img: &Image, deg: f32) -> Image {
@@ -123,8 +167,7 @@ pub fn rotate(img: &Image, deg: f32) -> Image {
     }
     let (sin, cos) = deg.to_radians().sin_cos();
     let (w, h) = (img.w as f32, img.h as f32);
-    let nw = ((w * cos).abs() + (h * sin).abs() - 1e-3).ceil().max(1.0) as u32;
-    let nh = ((w * sin).abs() + (h * cos).abs() - 1e-3).ceil().max(1.0) as u32;
+    let (nw, nh) = rotated_size(img.w, img.h, deg);
     let src = premul(img);
     let mut out = vec![0.0f32; nw as usize * nh as usize * 4];
     let (cx, cy, ncx, ncy) = (w / 2.0, h / 2.0, nw as f32 / 2.0, nh as f32 / 2.0);

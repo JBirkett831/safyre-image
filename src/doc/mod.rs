@@ -182,6 +182,26 @@ impl Doc {
         true
     }
 
+    /// How big layer `i` merged into the one below would be.
+    pub fn merged_size(&self, i: usize) -> Option<(u32, u32)> {
+        if i == 0 || i >= self.layers.len() {
+            return None;
+        }
+        let rect = |l: &Layer| image::Rect {
+            x: l.x,
+            y: l.y,
+            w: l.image.w,
+            h: l.image.h,
+        };
+        let (a, b) = (rect(&self.layers[i - 1]), rect(&self.layers[i]));
+        let r = if self.layers[i].visible {
+            a.union(b)
+        } else {
+            a
+        };
+        Some((r.w, r.h))
+    }
+
     /// "Layer N" for the lowest N not already used.
     pub fn next_name(&self) -> String {
         (1..)

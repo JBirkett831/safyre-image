@@ -202,7 +202,8 @@ impl Store {
             if e.file.contains('/') {
                 return Err(io::Error::other("bad layer file"));
             }
-            let image = load::open(&dir.join(&e.file)).map_err(io::Error::other)?;
+            let image =
+                load::open_with(&dir.join(&e.file), load::KEPT).map_err(io::Error::other)?;
             let mut l = Layer::raster(&e.name, image);
             l.x = e.x;
             l.y = e.y;
@@ -423,5 +424,21 @@ mod tests {
         assert_ne!(a, b);
         assert!(a.0.chars().all(|c| c.is_ascii_hexdigit() || c == '-'));
         assert!(s.load(&Id("../../etc".into())).is_err());
+    }
+}
+
+#[cfg(test)]
+mod limit_tests {
+    use super::*;
+    use crate::doc::{Doc, image::Image};
+
+    #[test]
+    fn kept_layer_bigger_than_import_limit_reopens() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path().to_path_buf());
+        let id = s.create(None);
+        let d = Doc::from_image(Image::new(16400, 2), "wide");
+        s.save(&id, &d, None).unwrap();
+        assert_eq!(s.load(&id).unwrap().0.layers[0].image.w, 16400);
     }
 }

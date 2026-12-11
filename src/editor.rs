@@ -38,6 +38,15 @@ pub const HISTORY_BYTES: usize = 768 * 1024 * 1024;
 pub const SAVE_AFTER: Duration = Duration::from_secs(2);
 /// How long a note shows.
 pub const NOTE_FOR: Duration = Duration::from_secs(3);
+/// Said when an edit would make a layer or the picture too big.
+pub const TOO_BIG: &str =
+    "That would make it too big (largest is 16384 × 16384, 100 million pixels).";
+
+/// Whether a layer or picture of this size is allowed.
+fn fits(s: (u32, u32)) -> bool {
+    crate::io::load::fits(s.0, s.1)
+}
+
 /// A new picture's size.
 pub const NEW_SIZE: (u32, u32) = (1200, 800);
 
@@ -363,6 +372,8 @@ enum Gesture {
     Number {
         control: Control,
         last_x: f32,
+        /// Dragged (rather than clicked).
+        moved: bool,
     },
 }
 
@@ -1021,13 +1032,29 @@ impl Editor {
         let Some(l) = doc.layers.get_mut(layer) else {
             return;
         };
+        let mut was = None;
         if let LayerKind::Text(spec) = &mut l.kind {
+            was = Some((spec.clone(), l.name.clone(), l.image.clone()));
             f(spec, fresh);
             if let Some(first) = spec.text.lines().next() {
                 l.name = first.chars().take(24).collect();
             }
         }
         self.render_text(layer);
+        // Too big: back to how it was.
+        let Some(doc) = &mut self.doc else { return };
+        let Some(l) = doc.layers.get_mut(layer) else {
+            return;
+        };
+        if !fits((l.image.w, l.image.h))
+            && let Some((spec, name, image)) = was
+        {
+            l.kind = LayerKind::Text(spec);
+            l.name = name;
+            l.image = image;
+            self.touched(layer, None);
+            self.say(TOO_BIG);
+        }
     }
 
     fn stop_typing(&mut self) {
@@ -1053,8 +1080,35 @@ impl Editor {
 
     // ---- Transform -------------------------------------------------------
 
+    /// The sizes an edit would make, if it can be told beforehand.
+    fn sizes_after(&self, c: Control) -> Vec<(u32, u32)> {
+        let Some(doc) = &self.doc else { return vec![] };
+        let l = &doc.layers[doc.current];
+        let to = (self.size_to.0.max(1), self.size_to.1.max(1));
+        match (c, self.whole) {
+            (Control::Angle, _) => vec![transform::rotated_size(l.image.w, l.image.h, self.angle)],
+            (Control::Resize, false) | (Control::CanvasSize, _) => vec![to],
+            (Control::Resize, true) => {
+                let (sx, sy) = (to.0 as f32 / doc.w as f32, to.1 as f32 / doc.h as f32);
+                let mut v = vec![to];
+                v.extend(doc.layers.iter().map(|l| {
+                    (
+                        (l.image.w as f32 * sx).round() as u32,
+                        (l.image.h as f32 * sy).round() as u32,
+                    )
+                }));
+                v
+            }
+            _ => vec![],
+        }
+    }
+
     fn transform(&mut self, c: Control) {
         self.finish_pending();
+        if !self.sizes_after(c).into_iter().all(fits) {
+            self.say(TOO_BIG);
+            return;
+        }
         let Some(before) = self.snapshot() else {
             return;
         };
@@ -1103,7 +1157,15 @@ impl Editor {
             }
             (Control::RotateLeft, false) => doc.transform_layer(i, |m| transform::rotate(m, 270.0)),
             (Control::RotateRight, false) => doc.transform_layer(i, |m| transform::rotate(m, 90.0)),
-            (Control::Angle, _) => doc.transform_layer(i, |m| transform::rotate(m, angle)),
+            (Control::Angle, _) => {
+                doc.transform_layer(i, |m| transform::rotate(m, angle));
+                // Turning again shouldn't keep growing clear edges.
+                let l = &mut doc.layers[i];
+                let (img, dx, dy) = transform::trim(&l.image);
+                l.image = Arc::new(img);
+                l.x += dx;
+                l.y += dy;
+            }
             (Control::FlipH, false) => doc.transform_layer(i, |m| {
                 let mut m = m.clone();
                 transform::flip_h(&mut m);
@@ -1362,6 +1424,10 @@ impl Editor {
                 doc.duplicate(i);
             }
             LayerAction::MergeDown => {
+                if doc.merged_size(i).is_some_and(|s| !fits(s)) {
+                    self.say(TOO_BIG);
+                    return vec![];
+                }
                 if !doc.merge_down(i) {
                     self.say("Nothing below to merge into");
                     return vec![];
@@ -1755,12 +1821,10 @@ impl Editor {
                     self.gesture = Gesture::Number {
                         control: c,
                         last_x: at.0,
+                        moved: false,
                     };
                     if c == Control::Font {
                         return self.click_control(c);
-                    }
-                    if c == Control::Angle {
-                        return vec![];
                     }
                 } else {
                     return self.click_control(c);
@@ -1845,11 +1909,16 @@ impl Editor {
             }
             Gesture::Crop { to, .. } => *to = p,
             Gesture::LayerDrag { y, .. } => *y = at.1,
-            Gesture::Number { control, last_x } => {
+            Gesture::Number {
+                control,
+                last_x,
+                moved,
+            } => {
                 let d = at.0 - *last_x;
                 if d.abs() >= 4.0 {
                     let c = *control;
                     *last_x = at.0;
+                    *moved = true;
                     let steps = (d / 4.0).round();
                     self.nudge(c, steps);
                 }
@@ -1911,6 +1980,12 @@ impl Editor {
                     h: (y1 - y0) as u32,
                 });
             }
+            // "Turn by" turns when clicked, not dragged.
+            Gesture::Number {
+                control: Control::Angle,
+                moved: false,
+                ..
+            } => self.transform(Control::Angle),
             Gesture::LayerDrag { from, y } => {
                 // Dropped on another layer's bead: take its place.
                 let Some(to) = self.layer_drop_target(y) else {

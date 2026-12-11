@@ -270,3 +270,105 @@ fn new_picture_mid_stroke_ends_the_stroke() {
     );
     assert!(!e.busy());
 }
+
+fn press(e: &mut Editor, c: Control) {
+    e.on(down((0.0, 0.0)), Some(Target::Control(c)));
+    e.on(
+        Input::Up {
+            at: (0.0, 0.0),
+            button: Button::Primary,
+        },
+        None,
+    );
+}
+
+fn note(e: &Editor) -> String {
+    e.note.as_ref().map(|(t, _)| t.clone()).unwrap_or_default()
+}
+
+#[test]
+fn free_turn_refused_when_too_big() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(16000, 10), None);
+    e.set_tool(Tool::Transform);
+    e.angle = 45.0;
+    press(&mut e, Control::Angle);
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert_eq!((l.image.w, l.image.h), (16000, 10), "turned anyway");
+    assert!(note(&e).contains("too big"), "{}", note(&e));
+}
+
+#[test]
+fn free_turn_trims_clear_edges() {
+    let (mut e, _d) = ed();
+    let mut img = Image::new(100, 100);
+    for y in 45..55 {
+        for x in 45..55 {
+            img.set(x, y, [9, 9, 9, 255]);
+        }
+    }
+    e.open_image(img, None);
+    e.set_tool(Tool::Transform);
+    e.angle = 15.0;
+    for _ in 0..6 {
+        press(&mut e, Control::Angle);
+    }
+    let l = &e.doc.as_ref().unwrap().layers[0];
+    assert!(
+        l.image.w <= 20 && l.image.h <= 20,
+        "grew to {}x{}",
+        l.image.w,
+        l.image.h
+    );
+}
+
+#[test]
+fn canvas_size_refused_when_too_big() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(10, 10), None);
+    e.set_tool(Tool::Transform);
+    e.whole = true;
+    e.size_to = (16384, 16384);
+    press(&mut e, Control::CanvasSize);
+    assert_eq!(e.doc.as_ref().unwrap().w, 10);
+    assert!(note(&e).contains("too big"));
+}
+
+#[test]
+fn merge_of_far_apart_layers_refused() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(2, 2), None);
+    let doc = e.doc.as_mut().unwrap();
+    let mut far = crate::doc::Layer::raster("far", picture(1, 1));
+    far.x = 20_000;
+    doc.add_layer(far);
+    let fx = e.on(key('e', true, false), None);
+    assert!(fx.is_empty());
+    assert_eq!(e.doc.as_ref().unwrap().layers.len(), 2);
+    assert!(note(&e).contains("too big"));
+}
+
+#[test]
+fn text_too_tall_is_refused() {
+    let (mut e, _d) = ed();
+    e.open_image(picture(50, 50), None);
+    e.set_tool(Tool::Text);
+    e.text.size = 800.0;
+    e.start_text_at((1.0, 1.0));
+    // Ink on every line (blank lines have no ink to measure).
+    for _ in 0..30 {
+        e.on(Input::Text("x".into()), None);
+        e.on(
+            Input::Key {
+                key: Key::Enter,
+                mods: Mods::default(),
+                down: true,
+            },
+            None,
+        );
+    }
+    e.on(Input::Text("x".into()), None);
+    let d = e.doc.as_ref().unwrap();
+    assert!(d.layers[d.current].image.h <= 16384);
+    assert!(note(&e).contains("too big"));
+}
