@@ -33,11 +33,21 @@ impl Step {
     fn bytes(&self) -> usize {
         match self {
             Step::Pixels { before, after, .. } => before.px.len() + after.px.len(),
-            Step::Layers { before, after, .. } => before
-                .iter()
-                .chain(after)
-                .map(|l| l.image.px.len() + l.name.len() + 64)
-                .sum(),
+            Step::Layers { before, after, .. } => {
+                // Pixels shared by both sides (unchanged layers) are held by
+                // the picture anyway: only the ones that differ cost memory.
+                let own = |side: &[Layer], other: &[Layer]| -> usize {
+                    side.iter()
+                        .filter(|l| {
+                            !other
+                                .iter()
+                                .any(|o| std::sync::Arc::ptr_eq(&o.image, &l.image))
+                        })
+                        .map(|l| l.image.px.len())
+                        .sum()
+                };
+                own(before, after) + own(after, before) + (before.len() + after.len()) * 64
+            }
         }
     }
 
@@ -50,7 +60,7 @@ impl Step {
                 after,
             } => {
                 if let Some(l) = doc.layers.get_mut(*layer) {
-                    l.image
+                    l.pixels()
                         .paste(if forward { after } else { before }, rect.x, rect.y);
                 }
             }
@@ -157,7 +167,7 @@ mod tests {
             h: 1,
         };
         let before = d.snapshot_rect(0, r);
-        d.layers[0].image.set(x, 0, c);
+        d.layers[0].pixels().set(x, 0, c);
         let after = d.snapshot_rect(0, r);
         h.record(Step::Pixels {
             layer: 0,
@@ -267,5 +277,34 @@ mod tests {
         let mut h = History::new(100);
         assert!(!h.undo(&mut d));
         assert!(!h.redo(&mut d));
+    }
+}
+
+#[cfg(test)]
+mod sharing_tests {
+    use super::*;
+    use crate::doc::{Doc, Layer, image::Image};
+
+    #[test]
+    fn layers_step_counts_only_changed_layers() {
+        let mut d = Doc::new(200, 200);
+        for _ in 0..6 {
+            d.add_layer(Layer::raster("big", Image::new(200, 200)));
+        }
+        let one = 200 * 200 * 4;
+        let (before, bc, bs) = (d.layers.clone(), d.current, (d.w, d.h));
+        d.layers[3].visible = false;
+        let mut h = History::new(3 * one);
+        h.record(Step::Layers {
+            before,
+            before_current: bc,
+            after: d.layers.clone(),
+            after_current: d.current,
+            before_size: bs,
+            after_size: (d.w, d.h),
+        });
+        assert!(h.bytes() < one, "a hide cost {} bytes", h.bytes());
+        assert!(h.undo(&mut d));
+        assert!(d.layers[3].visible);
     }
 }

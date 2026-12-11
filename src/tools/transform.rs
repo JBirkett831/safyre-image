@@ -212,7 +212,7 @@ impl Doc {
         for l in &mut self.layers {
             let nw = (l.image.w as f32 * sx).round().max(1.0) as u32;
             let nh = (l.image.h as f32 * sy).round().max(1.0) as u32;
-            l.image = resize(&l.image, nw, nh);
+            l.image = std::sync::Arc::new(resize(&l.image, nw, nh));
             l.x = (l.x as f32 * sx).round() as i32;
             l.y = (l.y as f32 * sy).round() as i32;
             l.kind = LayerKind::Raster;
@@ -228,7 +228,7 @@ impl Doc {
         };
         let cx = l.x as f32 + l.image.w as f32 / 2.0;
         let cy = l.y as f32 + l.image.h as f32 / 2.0;
-        l.image = f(&l.image);
+        l.image = std::sync::Arc::new(f(&l.image));
         l.x = (cx - l.image.w as f32 / 2.0).round() as i32;
         l.y = (cy - l.image.h as f32 / 2.0).round() as i32;
         l.kind = LayerKind::Raster;

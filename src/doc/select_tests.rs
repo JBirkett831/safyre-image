@@ -54,7 +54,7 @@ fn delete_selection_partial_coverage() {
 #[test]
 fn cut_to_layer_keeps_look() {
     let mut d = Doc::from_image(solid(6, 6, [200, 50, 50, 255]), "char");
-    d.layers[0].image.set(2, 3, [0, 200, 180, 255]);
+    d.layers[0].pixels().set(2, 3, [0, 200, 180, 255]);
     let before = flatten(&d);
     d.selection = Some(sel(
         6,

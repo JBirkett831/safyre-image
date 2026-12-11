@@ -5,6 +5,7 @@
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -335,7 +336,7 @@ enum Gesture {
         stroke: Stroke,
         mode: PaintMode,
         layer: usize,
-        before: Image,
+        before: Arc<Image>,
     },
     Lasso {
         points: Vec<(f32, f32)>,
@@ -865,7 +866,7 @@ impl Editor {
         let Some(doc) = &self.doc else { return vec![] };
         let img = match doc.copy_selection() {
             Some(i) => i,
-            None => doc.layers[doc.current].image.clone(),
+            None => (*doc.layers[doc.current].image).clone(),
         };
         vec![Effect::CopyImage(img)]
     }
@@ -926,7 +927,7 @@ impl Editor {
             .map(|m| (m, l.x + rc.rect.x, l.y + rc.rect.y));
         colour::tint(&mut part, area, self.tint, self.strength);
         colour::hsb(&mut part, area, self.hue, self.sat, self.bright);
-        l.image.paste(&part, rc.rect.x, rc.rect.y);
+        l.pixels().paste(&part, rc.rect.x, rc.rect.y);
         let (layer, rect) = (rc.layer, rc.rect);
         self.touched(layer, Some(rect));
     }
@@ -993,7 +994,7 @@ impl Editor {
             return;
         };
         let fonts = self.fonts.get_or_insert_with(Fonts::load);
-        l.image = fonts.render(spec);
+        l.image = Arc::new(fonts.render(spec));
         self.touched(layer, None);
     }
 
@@ -1056,7 +1057,7 @@ impl Editor {
                 let (w, h) = (doc.w as i32, doc.h as i32);
                 for l in &mut doc.layers {
                     let (lw, lh) = (l.image.w as i32, l.image.h as i32);
-                    l.image = transform::rotate(&l.image, deg);
+                    l.image = Arc::new(transform::rotate(&l.image, deg));
                     (l.x, l.y) = if deg == 90.0 {
                         (h - (l.y + lh), l.x)
                     } else {
@@ -1071,10 +1072,10 @@ impl Editor {
                 let (w, h) = (doc.w as i32, doc.h as i32);
                 for l in &mut doc.layers {
                     if c == Control::FlipH {
-                        transform::flip_h(&mut l.image);
+                        transform::flip_h(l.pixels());
                         l.x = w - (l.x + l.image.w as i32);
                     } else {
-                        transform::flip_v(&mut l.image);
+                        transform::flip_v(l.pixels());
                         l.y = h - (l.y + l.image.h as i32);
                     }
                     l.kind = LayerKind::Raster;
@@ -1337,7 +1338,7 @@ impl Editor {
             return vec![];
         }
         match a {
-            LayerAction::Copy => return vec![Effect::CopyImage(doc.layers[i].image.clone())],
+            LayerAction::Copy => return vec![Effect::CopyImage((*doc.layers[i].image).clone())],
             LayerAction::Paste => {
                 doc.current = i;
                 return vec![Effect::Paste { as_new: false }];

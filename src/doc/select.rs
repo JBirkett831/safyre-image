@@ -36,7 +36,7 @@ impl Doc {
                 let (lx, ly) = ((x - l.x) as u32, (y - l.y) as u32);
                 let mut p = l.image.get(lx, ly);
                 p[3] = ((p[3] as u32 * (255 - c) + 127) / 255) as u8;
-                l.image.set(lx, ly, p);
+                l.pixels().set(lx, ly, p);
             }
         }
         Some(r)

@@ -9,7 +9,10 @@ pub mod select;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 use crate::tools::text::TextSpec;
 use image::Image;
@@ -33,7 +36,9 @@ pub struct Layer {
     /// Stays the same while the layer lives (copies get new ones).
     pub id: u64,
     pub name: String,
-    pub image: Image,
+    /// Shared with undo steps and saves until changed (copy on write:
+    /// change it through [`Layer::pixels`]).
+    pub image: Arc<Image>,
     /// Top left in picture pixels (may be outside the picture).
     pub x: i32,
     pub y: i32,
@@ -42,11 +47,16 @@ pub struct Layer {
 }
 
 impl Layer {
+    /// The pixels, to change (copied first if anything else holds them).
+    pub fn pixels(&mut self) -> &mut Image {
+        Arc::make_mut(&mut self.image)
+    }
+
     pub fn raster(name: &str, image: Image) -> Layer {
         Layer {
             id: new_id(),
             name: name.to_string(),
-            image,
+            image: Arc::new(image),
             x: 0,
             y: 0,
             visible: true,
@@ -164,7 +174,7 @@ impl Doc {
             t.y -= r.y;
             compose::draw_layer(&mut img, &t);
         }
-        below.image = img;
+        below.image = Arc::new(img);
         below.x = r.x;
         below.y = r.y;
         below.kind = LayerKind::Raster;

@@ -290,7 +290,7 @@ mod tests {
         img.set(1, 1, [1, 2, 3, 200]);
         let mut d = Doc::from_image(img, "Character");
         let mut eyes = Layer::raster("Eyes", Image::new(2, 1));
-        eyes.image.set(0, 0, [40, 160, 150, 255]);
+        eyes.pixels().set(0, 0, [40, 160, 150, 255]);
         eyes.x = 2;
         eyes.y = -1;
         eyes.visible = false;

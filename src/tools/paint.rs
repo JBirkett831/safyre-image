@@ -42,7 +42,7 @@ pub struct Stroke {
     last: (f32, f32),
     /// Distance walked since the last dab.
     carry: f32,
-    base: Image,
+    base: std::sync::Arc<Image>,
     cover: Vec<f32>,
     touched: Option<Rect>,
 }
@@ -176,7 +176,7 @@ impl Stroke {
                         [b[0], b[1], b[2], (b[3] as f32 * (1.0 - k)).round() as u8]
                     }
                 };
-                layer.image.set(lx, ly, out);
+                layer.pixels().set(lx, ly, out);
                 changed = true;
             }
         }
