@@ -3,6 +3,7 @@
 pub mod compose;
 pub mod image;
 pub mod mask;
+pub mod select;
 
 #[cfg(test)]
 mod tests;
